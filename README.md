@@ -6,6 +6,8 @@ NoGate lets you sign in to several accounts, compare remaining usage, and choose
 
 NoGate is an independent community project. Codex Desktop is the only working integration. Gemini and Claude appear as **Coming Soon** in the interface.
 
+<img width="1326" height="887" alt="image" src="https://github.com/user-attachments/assets/45262dd3-6b1a-49e0-b454-3966a7edf2a0" />
+
 > [!IMPORTANT]
 > **Single-window mode shares local history.** The selected account uses the main Codex home, including its local chats, projects, and settings. Other Codex clients using that home can also pick up the selected sign-in. Use separate windows when you need separate local histories.
 
