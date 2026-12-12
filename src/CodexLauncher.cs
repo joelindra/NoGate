@@ -32,16 +32,24 @@ namespace NoGate
             IntPtr window = FindWindow(data);
             if (window != IntPtr.Zero) return window;
 
-            if (profile.IsDefault)
-            {
-                RunPackageCommand("Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') " +
-                    "-ArgumentList ('shell:AppsFolder\\' + $package.PackageFamilyName + '!' + $app.Id)");
-            }
-            else
+            string manual = CodexRpc.DesktopPath;
+            bool direct = !string.IsNullOrEmpty(manual) && !IsStoreDesktop(manual);
+            if (!profile.IsDefault)
             {
                 Directory.CreateDirectory(store.CodexHome(profile));
                 Directory.CreateDirectory(data);
-                StartIsolated(root);
+                if (direct) StartProfile(root, manual);
+                else StartIsolated(root);
+            }
+            else if (direct)
+            {
+                using (Process.Start(new ProcessStartInfo(manual) {
+                    UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(manual) })) { }
+            }
+            else
+            {
+                RunPackageCommand("Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') " +
+                    "-ArgumentList ('shell:AppsFolder\\' + $package.PackageFamilyName + '!' + $app.Id)");
             }
 
             var timeout = Stopwatch.StartNew();
@@ -84,11 +92,16 @@ namespace NoGate
             string app = Path.Combine(path.ToString(), "app");
             string exe = Path.Combine(app, "ChatGPT.exe");
             if (!File.Exists(exe)) exe = Path.Combine(app, "Codex.exe");
+            StartProfile(root, exe);
+        }
+
+        private static void StartProfile(string root, string exe)
+        {
             string data = Path.Combine(root, "desktop");
             var start = new ProcessStartInfo(exe, DataArgument + "\"" + data + "\"")
             {
                 UseShellExecute = false,
-                WorkingDirectory = app,
+                WorkingDirectory = Path.GetDirectoryName(exe),
                 CreateNoWindow = true
             };
             start.EnvironmentVariables["CODEX_HOME"] = Path.Combine(root, "codex");
@@ -100,8 +113,11 @@ namespace NoGate
 
         private static void RunPackageCommand(string command)
         {
+            string manual = CodexRpc.DesktopPath;
+            string selection = string.IsNullOrEmpty(manual) ? "" :
+                "Where-Object { $_.InstallLocation -eq " + Literal(Path.GetDirectoryName(Path.GetDirectoryName(manual))) + " } | ";
             string script = "$ErrorActionPreference = 'Stop'\n" +
-                "$package = Get-AppxPackage -Name OpenAI.Codex | " +
+                "$package = Get-AppxPackage -Name OpenAI.Codex | " + selection +
                 "Sort-Object { [version]$_.Version } -Descending | Select-Object -First 1\n" +
                 "if (-not $package) { exit 10 }\n" +
                 "$manifest = Get-AppxPackageManifest -Package $package.PackageFullName\n" +
@@ -257,6 +273,12 @@ namespace NoGate
             return false;
         }
 
+        private static bool IsStoreDesktop(string executable)
+        {
+            return executable.IndexOf(@"\WindowsApps\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                string.Equals(Path.GetFileName(Path.GetDirectoryName(executable)), "app", StringComparison.OrdinalIgnoreCase);
+        }
+
         private static IntPtr FindWindow(string data)
         {
             bool running;
@@ -288,8 +310,8 @@ namespace NoGate
                         string executable = item["ExecutablePath"] as string;
                         string commandLine = item["CommandLine"] as string;
                         if (executable == null || commandLine == null ||
-                            executable.IndexOf(@"\WindowsApps\OpenAI.Codex_", StringComparison.OrdinalIgnoreCase) < 0 ||
-                            !string.Equals(Path.GetFileName(Path.GetDirectoryName(executable)), "app", StringComparison.OrdinalIgnoreCase) ||
+                            (!string.Equals(executable, CodexRpc.DesktopPath, StringComparison.OrdinalIgnoreCase) &&
+                                !IsStoreDesktop(executable)) ||
                             !MatchesProfile(CommandArguments(commandLine), data)) continue;
 
                         try

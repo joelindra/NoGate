@@ -15,10 +15,14 @@ namespace NoGate
         public int Minutes { get; set; }
         public bool MinimizeToTray { get; set; }
 
+        public string CodexPath { get; set; }
+        public string GeminiPath { get; set; }
+        public string ClaudePath { get; set; }
+
         public Preferences()
         {
             Threshold = 15;
-            Minutes = 5;
+            Minutes = 10;
         }
 
         public static Preferences Load(string path)
@@ -30,6 +34,7 @@ namespace NoGate
             catch (InvalidOperationException) { return new Preferences { MaskEmails = true }; }
             if (settings == null || settings.Minutes < 1 || settings.Minutes > 120 ||
                 settings.Threshold < 1 || settings.Threshold > 100) return new Preferences();
+            settings.Minutes = Math.Max(5, settings.Minutes);
             return settings;
         }
 
@@ -54,7 +59,7 @@ namespace NoGate
 
         private void ApplyPreferences()
         {
-            refreshTimer.Interval = preferences.Minutes * 60000;
+            CodexRpc.DesktopPath = preferences.CodexPath;
             foreach (var profile in profiles) profile.Masked = preferences.MaskEmails;
         }
 
@@ -63,50 +68,14 @@ namespace NoGate
             if (busy) return;
             try
             {
-                using (var dialog = new Form {
-                    Text = "NoGate settings", Icon = Icon, BackColor = Theme.Background, ForeColor = Theme.Ink,
-                    ClientSize = new Size(435, 377), Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog,
-                    StartPosition = FormStartPosition.CenterParent, MaximizeBox = false, MinimizeBox = false,
-                    ShowInTaskbar = false, AutoScaleMode = AutoScaleMode.Dpi })
+                bool wasEnabled;
+                using (var key = Registry.CurrentUser.OpenSubKey(StartupPath))
+                    wasEnabled = key != null && key.GetValue("NoGate") != null;
+                using (var dialog = new SettingsDialog(preferences, wasEnabled) { Icon = Icon })
                 {
-                    var mask = new CheckBox { Text = "Hide email addresses", Checked = preferences.MaskEmails };
-                    var trayMode = new CheckBox { Text = "Minimize to the system tray", Checked = preferences.MinimizeToTray };
-                    var startup = new CheckBox { Text = "Start NoGate with Windows" };
-                    using (var key = Registry.CurrentUser.OpenSubKey(StartupPath))
-                        startup.Checked = key != null && key.GetValue("NoGate") != null;
-                    bool wasEnabled = startup.Checked;
-                    var alerts = new CheckBox { Text = "Low quota notifications", Checked = preferences.Alerts };
-                    int top = 14;
-                    foreach (var check in new[] { mask, trayMode, startup, alerts })
-                    {
-                        check.SetBounds(22, top, 390, 32);
-                        dialog.Controls.Add(check);
-                        top += 34;
-                    }
-                    var threshold = new NumericUpDown { Minimum = 1, Maximum = 100, Value = preferences.Threshold };
-                    var frequency = new NumericUpDown { Minimum = 1, Maximum = 120, Value = preferences.Minutes };
-                    foreach (var number in new[] { threshold, frequency })
-                    {
-                        var label = new Label { Text = number == threshold ? "Alert at or below (%)" : "Refresh every (minutes)" };
-                        label.SetBounds(23, top + 4, 260, 25);
-                        number.SetBounds(322, top, 85, 27);
-                        number.BackColor = Theme.Raised;
-                        number.ForeColor = Theme.Ink;
-                        dialog.Controls.AddRange(new Control[] { label, number });
-                        top += 37;
-                    }
-                    var notice = new Label { Text = "Single-window mode shares local chat history and projects across accounts on this computer.", ForeColor = Theme.Muted };
-                    notice.SetBounds(23, 235, 385, 58);
-                    var save = new ActionButton("Save settings", true) { Left = 276, Top = 314, DialogResult = DialogResult.OK };
-                    var cancel = new ActionButton("Cancel", false) { Left = 170, Top = 314, DialogResult = DialogResult.Cancel };
-                    dialog.Controls.AddRange(new Control[] { notice, save, cancel });
-                    dialog.AcceptButton = save;
-                    dialog.CancelButton = cancel;
                     dialog.Shown += delegate { SetCaptionTheme(dialog.Handle); };
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
-
-                    var updated = new Preferences { MaskEmails = mask.Checked, Alerts = alerts.Checked,
-                        Threshold = (int)threshold.Value, Minutes = (int)frequency.Value, MinimizeToTray = trayMode.Checked };
+                    var updated = dialog.Result;
                     updated.Save(store.SettingsPath);
                     preferences = updated;
                     ApplyPreferences();
@@ -116,15 +85,33 @@ namespace NoGate
                     ShowCurrentAccount();
                     hints.SetToolTip(status, "");
                     status.Text = "Settings saved.";
-                    if (startup.Checked != wasEnabled)
+                    if (dialog.Startup != wasEnabled)
                         using (var key = Registry.CurrentUser.CreateSubKey(StartupPath))
                         {
-                            if (startup.Checked) key.SetValue("NoGate", "\"" + Application.ExecutablePath + "\"");
+                            if (dialog.Startup) key.SetValue("NoGate", "\"" + Application.ExecutablePath + "\"");
                             else key.DeleteValue("NoGate", false);
                         }
                 }
             }
             catch (Exception) { status.Text = "Some settings could not be saved. Check Windows permissions."; }
+        }
+
+        private void AddShortcut(string name, string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            trayMenu.Items.Add("Open " + name, null, delegate
+            {
+                try
+                {
+                    string exe = AppPaths.Validate(path);
+                    using (System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) {
+                        WorkingDirectory = Path.GetDirectoryName(exe), UseShellExecute = false })) { }
+                }
+                catch (Exception)
+                {
+                    tray.ShowBalloonTip(5000, "Cannot open " + name, "Check the application path in Settings.", ToolTipIcon.Warning);
+                }
+            });
         }
 
         protected override void OnResize(EventArgs args)

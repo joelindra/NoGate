@@ -313,7 +313,7 @@ namespace NoGate
             }
         }
 
-        private static ProcessStartInfo NewProcess(string file, string arguments)
+        internal static ProcessStartInfo NewProcess(string file, string arguments)
         {
             return new ProcessStartInfo(file, arguments)
             {
@@ -349,25 +349,15 @@ namespace NoGate
             }
         }
 
+        public static volatile string DesktopPath;
+
         private static string ResolveExecutable()
         {
-            const string command = "$p=Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1; " +
-                "if($p){ [Console]::OutputEncoding=[Text.Encoding]::UTF8; Join-Path $p.InstallLocation 'app\\resources\\codex.exe' }";
-            string powershell = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
-            string arguments = "-NoProfile -NonInteractive -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(command));
-            using (var resolver = Process.Start(NewProcess(powershell, arguments)))
-            {
-                var output = resolver.StandardOutput.ReadToEndAsync();
-                resolver.BeginErrorReadLine();
-                if (!resolver.WaitForExit(6000))
-                {
-                    resolver.Kill();
-                    throw new TimeoutException("Could not read the Codex Desktop package.");
-                }
-                string path = output.GetAwaiter().GetResult().Trim();
-                if (resolver.ExitCode == 0 && File.Exists(path)) return path;
-                throw new InvalidOperationException("The CLI bundled with Codex Desktop could not be found.");
-            }
+            string desktop = DesktopPath;
+            if (!string.IsNullOrEmpty(desktop)) return AppPaths.BundledCli(desktop);
+            string cli = InstalledApps.Detect().Cli;
+            if (cli == null) throw new InvalidOperationException("The CLI bundled with Codex Desktop could not be found.");
+            return cli;
         }
 
         public object Call(string method, object parameters)

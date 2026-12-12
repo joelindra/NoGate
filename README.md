@@ -20,7 +20,17 @@ Download or clone the source, open Windows PowerShell in the folder containing `
 .\bin\NoGate.exe
 ```
 
-The script compiles the WinForms application using the framework libraries and embeds the app icon. You can also build to a different folder with `.\build.ps1 -OutputDirectory .\out`. Before rebuilding a running copy, choose **Quit NoGate** from the tray menu.
+The script compiles the WinForms application using the framework libraries and embeds the app icon. You can also build to a different folder with `.\build.ps1 -OutputDirectory .\out`. Rebuilding a running copy automatically quits and restarts that copy after compilation succeeds. Close any open dialogs within 60 seconds. If NoGate stays busy, the existing build remains in place. Use `.\build.ps1 -Run` to launch even when NoGate was closed.
+
+## Application paths
+
+Open **Settings → Application paths**. Detected executables appear directly in the fields with an **Auto-detected** label. Hover to see the full path. Paste a local executable path or choose **Browse** to override it. Clear a manual path to restore detection. Saving settings keeps automatic paths dynamic.
+
+- **Codex Desktop** defaults to the newest registered `OpenAI.Codex` package. NoGate reuses the bundled CLI path for up to an hour, unless the file disappears or NoGate restarts. After a failed lookup, it waits five minutes before trying detection again.
+- For a manual installation, select the trusted desktop executable (`Codex.exe` or `ChatGPT.exe`) with a sibling `resources\codex.exe`. Store installations still use Windows package activation. Other builds launch directly and must support Codex profile isolation. Clear a version-specific path after a Store update if it stops working.
+- **Gemini** and **Claude** add launch shortcuts to the tray menu when found in supported Windows packages, App Paths registry entries or common installation folders, or when specified manually. They do not enable account switching or usage tracking.
+
+NoGate checks usage at startup and tracks the last check for each account. Pending new sign-ins can refresh once a minute while the manager is visible. **Refresh usage** bypasses the usage interval.
 
 ## Add your first account
 
@@ -44,7 +54,7 @@ The toggle saves your preference. It takes effect on the next open action. Finis
 
 - **Search accounts** matches the displayed name. **Filter / sort** filters by subscription plan and sorts by email or remaining quota.
 - **Remaining usage** shows the limits Codex reports, local reset times, and countdowns. The percentage in an account row is the lowest remaining general limit. **Usage unavailable** means NoGate could not obtain a reading.
-- **Settings** controls the refresh interval, email masking, startup with Windows, minimizing to the tray, and low-quota notifications. Refresh defaults to five minutes. Optional alerts default to a 15% threshold and keep usage checks running in the tray.
+- **Settings** controls the refresh interval, email masking, startup with Windows, minimizing to the tray, and low-quota notifications. New installations refresh every 10 minutes by default. Choose 5–120 minutes. Older intervals under 5 minutes are raised to 5. Optional alerts default to a 15% threshold and keep usage checks running in the tray.
 - **Sign in again** in the account menu starts the bundled Codex login flow. Complete it in your browser or press Esc in NoGate to cancel. Signing in with a different identity replaces that profile's login.
 - **Duplicate account** means the reported email and workspace name match another entry. Review the existing account before removing an extra shortcut.
 - **Remove shortcut** keeps the profile on disk. **Remove local profile** asks for confirmation and sends the separate profile, including local chats and sign-in data, to the Windows Recycle Bin. Switch away from that profile and close its window first.

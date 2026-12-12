@@ -53,6 +53,13 @@ namespace NoGate
 
         public IntPtr Open(Profile selected, Profile[] profiles, bool single, bool adding, Action<string> report)
         {
+            // Check the selected installation before closing windows or moving any sign-in.
+            string manual = CodexRpc.DesktopPath;
+            if (!string.IsNullOrEmpty(manual))
+            {
+                try { AppPaths.BundledCli(manual); }
+                catch (ArgumentException ex) { throw new InvalidOperationException("Check Codex Desktop in Settings. " + ex.Message); }
+            }
             if (adding) return launcher.Open(selected);
             return launcher.OpenAccount(selected, profiles, single, report);
         }
