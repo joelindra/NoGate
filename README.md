@@ -1,10 +1,10 @@
 # NoGate
 
-**Switch Codex Desktop accounts and check remaining usage from the Windows tray.**
-
 [Releases](https://github.com/joelindra/NoGate/releases) · [Installation](#installation) · [Usage and alerts](#usage-and-alerts) · [Troubleshooting](#troubleshooting) · [Build from source](#build-from-source)
 
-NoGate is an independent community project. Version 0.1.1 adds a Windows installer, a pixel-art dashboard, and faster window discovery across multiple profiles. The dashboard shows each account's remaining limits and reset times. You choose when to switch. Gemini is available as an optional launch shortcut.
+## About
+
+NoGate lets you switch between Codex Desktop accounts and check your remaining quota from the Windows tray.
 
 ![NoGate v0.1.1 dashboard with sample accounts and two quota windows](docs/nogate-v0.1.1.png)
 
