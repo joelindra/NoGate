@@ -14,14 +14,12 @@ namespace NoGate
         private bool hover;
         private int wheelRemainder;
 
-        public ScrollViewport(Control content, int topMargin)
+        public ScrollViewport(Control content)
         {
             this.content = content;
-            Dock = DockStyle.Fill;
-            Margin = new Padding(0, topMargin, 0, 0);
             BackColor = Theme.Surface;
             DoubleBuffered = true;
-            ResizeRedraw = true;
+
             Controls.Add(content);
             content.MouseWheel += delegate(object sender, MouseEventArgs args)
             {
@@ -38,6 +36,7 @@ namespace NoGate
 
         public void SetExtent(int height, bool reset)
         {
+            if (height == extent && !reset) return;
             extent = height;
             if (reset) offset = 0;
             Arrange();
@@ -54,7 +53,7 @@ namespace NoGate
             offset = Math.Min(offset, Maximum);
             int width = Math.Max(1, Width - (Maximum > 0 ? 14 : 0));
             content.SetBounds(0, -offset, width, Math.Max(Height, extent));
-            Invalidate();
+            Invalidate(new Rectangle(Math.Max(0, Width - 14), 0, 14, Height));
         }
 
         public void Reveal(int top, int height)
@@ -65,7 +64,9 @@ namespace NoGate
 
         private void ScrollTo(int position)
         {
-            offset = Math.Max(0, Math.Min(position, Maximum));
+            int next = Math.Max(0, Math.Min(position, Maximum));
+            if (next == offset) return;
+            offset = next;
             content.Top = -offset;
             Invalidate();
         }
@@ -125,8 +126,8 @@ namespace NoGate
             bool active = hover || grab >= 0;
             int width = active ? 7 : 5;
             int left = Width - width - 1;
-            Theme.Rounded(args.Graphics, new Rectangle(left, 0, width, Height), 4, Theme.Raised);
-            Theme.Rounded(args.Graphics, new Rectangle(left, ThumbTop, width, ThumbHeight), 4,
+            Theme.Box(args.Graphics, new Rectangle(left, 0, width, Height), 4, Theme.Raised);
+            Theme.Box(args.Graphics, new Rectangle(left, ThumbTop, width, ThumbHeight), 4,
                 active ? Theme.Accent : Color.FromArgb(83, 119, 123));
         }
     }

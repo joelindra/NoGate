@@ -18,11 +18,14 @@ namespace NoGate
                 return;
             }
 
+            if (args.Length > 0 && args[0].StartsWith("--", StringComparison.Ordinal)) return;
+
             var english = CultureInfo.GetCultureInfo("en-US");
             CultureInfo.DefaultThreadCurrentUICulture = english;
             Thread.CurrentThread.CurrentUICulture = english;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            bool restart = false;
             bool first;
             using (var mutex = new Mutex(true, @"Local\NoGate.Desktop", out first))
             {
@@ -36,13 +39,18 @@ namespace NoGate
                 {
                     string root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "NoGate");
                     using (var window = new MainWindow(new ProfileStore(root)))
+                    {
                         Application.Run(window);
+                        restart = window.Restart;
+                    }
                 }
                 catch (Exception error)
                 {
                     MessageBox.Show(error.Message, "NoGate", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
+                mutex.ReleaseMutex();
             }
+            if (restart) System.Diagnostics.Process.Start(Application.ExecutablePath);
         }
     }
 }

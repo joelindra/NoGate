@@ -14,6 +14,8 @@ namespace NoGate
 
         [DataMember(EmitDefaultValue = false)] public bool LoginOnly { get; set; }
         [DataMember(EmitDefaultValue = false)] public bool AwaitingLogin { get; set; }
+        public string Alias { get; set; }
+        public bool Pinned { get; set; }
         public bool Masked { get; set; }
         public string Email { get; set; }
         public string DisplayName
@@ -21,6 +23,7 @@ namespace NoGate
             get
             {
                 if (Masked) return IsDefault ? "Default account" : "Account " + Id.ToString("N").Substring(0, 5);
+                if (!string.IsNullOrWhiteSpace(Alias)) return Alias;
                 if (!string.IsNullOrWhiteSpace(Email)) return Email;
                 Guid oldId;
                 return Guid.TryParse(Name, out oldId) ? "Saved account" : Name;

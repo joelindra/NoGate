@@ -50,29 +50,30 @@ namespace NoGate
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(850, 526);
 
-            var general = Section("General", 20, 18, 330, 150);
+            var general = Section("General", 20, 18, 330, 215);
             var mask = Option(general, "Hide email addresses", settings.MaskEmails, 40);
             var tray = Option(general, "Minimize to the system tray", settings.MinimizeToTray, 73);
             startup = Option(general, "Start NoGate with Windows", launchAtStartup, 106);
 
-            var usage = Section("Usage & alerts", 20, 180, 330, 255);
-            var minutes = Number(usage, "Refresh every (minutes)", 5, 120, settings.Minutes, 51);
-            var alerts = Option(usage, "Low quota notifications", settings.Alerts, 94);
-            var limit = Number(usage, "Alert at or below (%)", 1, 100, settings.Threshold, 139);
+            var icon = Option(general, "Show quota color on tray icon", settings.DynamicIcon, 139);
+            var updates = Option(general, "Check GitHub daily for updates", settings.CheckUpdates, 172);
+
+            var usage = Section("Usage & alerts", 20, 245, 330, 190);
+            var minutes = Number(usage, "Active refresh (minutes)", 1, 120, settings.Minutes, 43);
+            var alerts = Option(usage, "Low quota notifications", settings.Alerts, 76);
+            var limit = Number(usage, "Alert at or below (%)", 1, 100, settings.Threshold, 113);
             limit.Enabled = alerts.Checked;
             alerts.CheckedChanged += delegate { limit.Enabled = alerts.Checked; };
-            Caption(usage, "With alerts on, usage checks continue while NoGate is in the tray.", 18, 186, 294, 58, Theme.Muted);
+            var reset = Option(usage, "Notify when quota returns", settings.ResetAlerts, 149);
 
-            var apps = Section("Application paths", 364, 18, 466, 417);
-            var codex = FileField(apps, "Codex Desktop", settings.CodexPath, 65);
-            var gemini = FileField(apps, "Gemini", settings.GeminiPath, 181);
-            var claude = FileField(apps, "Claude", settings.ClaudePath, 297);
+            var apps = Section("Application paths", 364, 18, 466, 288);
+            var codex = FileField(apps, "Codex Desktop", settings.CodexPath, 70);
+            var gemini = FileField(apps, "Gemini", settings.GeminiPath, 192);
 
             Action<InstalledApps> populate = delegate(InstalledApps found)
             {
                 codex.SetDetected(found.Codex);
                 gemini.SetDetected(found.Gemini);
-                claude.SetDetected(found.Claude);
             };
             if (InstalledApps.Current != null) populate(InstalledApps.Current);
             Shown += async delegate
@@ -81,7 +82,9 @@ namespace NoGate
                 if (!IsDisposed) populate(found);
             };
 
-            error = Caption(this, "Single-window mode shares local chats and projects across accounts on this computer.", 22, 450, 525, 58, Theme.Muted);
+            var note = Section("Single-window mode", 364, 318, 466, 117);
+            Caption(note, "Accounts share local chats and projects on this computer.", 18, 47, 430, 58, Theme.Muted);
+            error = Caption(this, "", 22, 450, 525, 58, Theme.Warning);
             var save = new ActionButton("Save settings", true) { Left = 692, Top = 462, Width = 138, AutoSize = false };
             var cancel = new ActionButton("Cancel", false) { Left = 582, Top = 462, Width = 100, AutoSize = false, DialogResult = DialogResult.Cancel };
             Controls.AddRange(new Control[] { cancel, save });
@@ -89,7 +92,7 @@ namespace NoGate
             CancelButton = cancel;
             save.Click += delegate
             {
-                foreach (var field in new[] { codex, gemini, claude })
+                foreach (var field in new[] { codex, gemini })
                 {
                     try
                     {
@@ -106,8 +109,10 @@ namespace NoGate
                     }
                 }
                 Result = new Preferences { MaskEmails = mask.Checked, MinimizeToTray = tray.Checked,
+                    ResetAlerts = reset.Checked, DynamicIcon = icon.Checked, CheckUpdates = updates.Checked,
+                    Pins = settings.Pins, Aliases = settings.Aliases,
                     Alerts = alerts.Checked, Minutes = (int)minutes.Value, Threshold = (int)limit.Value,
-                    CodexPath = codex.ManualPath, GeminiPath = gemini.ManualPath, ClaudePath = claude.ManualPath };
+                    CodexPath = codex.ManualPath, GeminiPath = gemini.ManualPath };
                 DialogResult = DialogResult.OK;
             };
         }

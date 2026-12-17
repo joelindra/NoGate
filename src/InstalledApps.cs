@@ -12,16 +12,21 @@ namespace NoGate
         private static readonly object sync = new object();
         private static volatile InstalledApps cached;
         private DateTime expires;
-        public string Codex, Cli, Gemini, Claude;
+        public string Codex, Cli, Gemini, CodexAppId;
 
         public static InstalledApps Current { get { return cached; } }
 
         public static InstalledApps Detect()
         {
+            return Detect(false);
+        }
+
+        public static InstalledApps Detect(bool force)
+        {
             lock (sync)
             {
                 var result = cached;
-                if (result != null && DateTime.UtcNow < result.expires &&
+                if (!force && result != null && DateTime.UtcNow < result.expires &&
                     (result.Cli == null || File.Exists(result.Cli))) return result;
 
                 result = new InstalledApps();
@@ -39,7 +44,6 @@ namespace NoGate
                     }
                 }
                 result.Gemini = result.Gemini ?? FindShortcut("Gemini");
-                result.Claude = result.Claude ?? FindShortcut("Claude");
                 result.expires = DateTime.UtcNow.AddMinutes(result.Cli == null ? 5 : 60);
                 cached = result;
                 return result;
@@ -85,7 +89,7 @@ namespace NoGate
             const string command = @"
 [Console]::OutputEncoding=[Text.Encoding]::UTF8
 $names = @{'OpenAI.Codex'='Codex';
-           'Claude'='Claude';'Anthropic.Claude'='Claude';'Google.Gemini'='Gemini'}
+           'Google.Gemini'='Gemini'}
 Get-AppxPackage | Where-Object { $names.ContainsKey($_.Name) } |
     Sort-Object { [version]$_.Version } -Descending | ForEach-Object {
         $pkg = $_
@@ -96,7 +100,7 @@ Get-AppxPackage | Where-Object { $names.ContainsKey($_.Name) } |
             if (!$app.Executable) { continue }
             if ($name -eq 'Codex') { if ($app.Id -ne 'App') { continue } }
             elseif ([IO.Path]::GetFileName($app.Executable) -ne ($name + '.exe')) { continue }
-            $name + '|' + (Join-Path $pkg.InstallLocation $app.Executable)
+            $name + '|' + (Join-Path $pkg.InstallLocation $app.Executable) + '|' + $pkg.PackageFamilyName + '!' + $app.Id
             break
         }
     }";
@@ -110,13 +114,19 @@ Get-AppxPackage | Where-Object { $names.ContainsKey($_.Name) } |
                 foreach (var line in output.GetAwaiter().GetResult().Split('\n'))
                 {
                     var pair = line.Trim().Split('|');
-                    if (pair.Length != 2 || !File.Exists(pair[1])) continue;
+                    if (pair.Length < 2 || pair.Length > 3) continue;
+                    if (!File.Exists(pair[1])) continue;
                     string path = Path.GetFullPath(pair[1]);
                     switch (pair[0])
                     {
                         case "CLI": Cli = Cli ?? path; break;
-                        case "Codex": Codex = Codex ?? path; break;
-                        case "Claude": Claude = Claude ?? path; break;
+                        case "Codex":
+                            if (Codex == null)
+                            {
+                                Codex = path;
+                                if (pair.Length == 3) CodexAppId = pair[2];
+                            }
+                            break;
                         case "Gemini": Gemini = Gemini ?? path; break;
                     }
                 }

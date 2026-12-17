@@ -10,7 +10,26 @@ namespace NoGate
     internal sealed partial class MainWindow
     {
         private readonly ListBox accounts = new ListBox();
-        private readonly FlowLayoutPanel quotaDetails = new FlowLayoutPanel();
+        private readonly PaintPanel quotaDetails = new PaintPanel();
+        private readonly PaintPanel accountCard = new PaintPanel();
+        private readonly PaintPanel usageCard = new PaintPanel();
+        private readonly PaintPanel footer = new PaintPanel();
+        private readonly ActionButton settings = new ActionButton("Settings", false);
+        private readonly Label modeTitle = new Label();
+        private readonly Label modeDescription = new Label();
+        private Rectangle searchBox;
+        private float scale = 1;
+        private bool resizing;
+        private bool layoutReady;
+        private Size arrangedSize;
+        private bool revealOnRestore;
+        private int inset;
+        private int cardStep;
+        private int overviewHeight;
+        private Quota displayedQuota;
+        private bool loading;
+        private int displayedThreshold;
+        private bool stale;
         private ScrollViewport accountScroll;
         private ScrollViewport usageScroll;
         private Guid? usageProfile;
@@ -24,130 +43,221 @@ namespace NoGate
         private Font headingFont;
         private Font labelFont;
         private Font smallFont;
-        private Font numberFont;
-        private Font brandFont;
+        private Bitmap skyline;
 
         private void BuildLayout()
         {
             headingFont = new Font("Segoe UI", 16, FontStyle.Bold);
             labelFont = new Font("Segoe UI", 10, FontStyle.Bold);
             smallFont = new Font("Segoe UI", 9);
-            numberFont = new Font("Segoe UI", 19, FontStyle.Bold);
-            brandFont = new Font("Segoe UI", 18, FontStyle.Bold);
-
-            var layout = Table(1, 5);
-            layout.Padding = new Padding(22, 15, 22, 10);
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 63));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 72));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 25));
-            Controls.Add(layout);
-
-            var header = Table(3, 1);
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 54));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 125));
-            var settings = new ActionButton("Settings", false) { Anchor = AnchorStyles.Right };
+            SuspendLayout();
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.Opaque, true);
+            using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
+            skyline = PixelArt.Skyline((int)(2 * scale));
+            MinimumSize = new Size(Px(820), Px(608));
             settings.Click += delegate { EditPreferences(); };
-            header.Controls.Add(settings, 2, 0);
-            var mark = new Panel { Width = 41, Height = 41, Anchor = AnchorStyles.Left, Margin = Padding.Empty };
-            mark.Paint += delegate(object sender, PaintEventArgs args)
-            {
-                args.Graphics.DrawIcon(brandIcon, mark.ClientRectangle);
-            };
-            header.Controls.Add(mark, 0, 0);
-            var headerLabels = Table(1, 2);
-            headerLabels.Padding = new Padding(0, 6, 0, 6);
-            headerLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 56));
-            headerLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 44));
-            headerLabels.Controls.Add(TextLabel("NoGate", brandFont, Theme.Ink), 0, 0);
-            headerLabels.Controls.Add(TextLabel("Manage your AI accounts and track usage.", smallFont, Theme.Muted), 0, 1);
-            header.Controls.Add(headerLabels, 1, 0);
-            layout.Controls.Add(header, 0, 0);
-            layout.Controls.Add(BuildProviders(), 0, 1);
-
-            var body = Table(2, 1);
-            body.Margin = new Padding(0, 14, 0, 12);
-            body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 43));
-            body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 57));
-            body.Controls.Add(BuildAccounts(), 0, 0);
-            body.Controls.Add(BuildUsage(), 1, 0);
-            layout.Controls.Add(body, 0, 2);
-
-            var footer = new SurfacePanel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(13, 9, 13, 9) };
-            var mode = Table(3, 1);
-            mode.BackColor = Theme.Surface;
-            mode.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 53));
-            mode.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            mode.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 138));
-            singleWindow.Anchor = AnchorStyles.Left;
-            singleWindow.AccessibleName = "Single-window mode";
-            singleWindow.AccessibleDescription = "Restart the main Codex window with the selected account and its existing local history.";
-            mode.Controls.Add(singleWindow, 0, 0);
-            var modeLabels = Table(1, 2);
-            modeLabels.BackColor = Theme.Surface;
-            modeLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            modeLabels.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
-            var modeTitle = TextLabel("Single-window mode", labelFont, Theme.Ink);
-            var modeDescription = TextLabel("Accounts share local chats and projects in the main window.", smallFont, Theme.Muted);
-            foreach (Label label in new[] { modeTitle, modeDescription })
+            currentName.Text = "Checking Codex…";
+            StyleLabel(currentName, labelFont, Theme.Ink);
+            StyleLabel(selectedName, headingFont, Theme.Ink);
+            StyleLabel(selectedStatus, smallFont, Theme.Muted);
+            StyleLabel(status, smallFont, Theme.Muted);
+            StyleLabel(modeTitle, labelFont, Theme.Ink);
+            StyleLabel(modeDescription, smallFont, Theme.Muted);
+            modeTitle.Text = "Single-window mode";
+            modeDescription.Text = "Keep chats and projects in one Codex window.";
+            singleWindow.AccessibleName = modeTitle.Text;
+            singleWindow.AccessibleDescription = modeDescription.Text;
+            foreach (var label in new[] { modeTitle, modeDescription })
             {
                 label.Cursor = Cursors.Hand;
-                label.Click += delegate
-                {
-                    if (singleWindow.Enabled) singleWindow.Checked = !singleWindow.Checked;
-                };
+                label.Click += delegate { if (singleWindow.Enabled) singleWindow.Checked = !singleWindow.Checked; };
             }
-            modeLabels.Controls.Add(modeTitle, 0, 0);
-            modeLabels.Controls.Add(modeDescription, 0, 1);
-            mode.Controls.Add(modeLabels, 1, 0);
-            open.Anchor = AnchorStyles.Right;
-            mode.Controls.Add(open, 2, 0);
-            footer.Controls.Add(mode);
-            layout.Controls.Add(footer, 0, 3);
-
-            status.Dock = DockStyle.Fill;
-            status.Margin = new Padding(1, 6, 0, 0);
-            status.Font = smallFont;
-            status.ForeColor = Theme.Muted;
-            status.AutoEllipsis = true;
-            status.TextAlign = ContentAlignment.MiddleLeft;
-            layout.Controls.Add(status, 0, 4);
+            foreach (var button in new[] { settings, refresh, add, filter, manage, open })
+            {
+                button.AutoSize = false;
+                button.MinimumSize = Size.Empty;
+            }
+            accountCard.BackColor = usageCard.BackColor = footer.BackColor = quotaDetails.BackColor = Theme.Surface;
+            accountCard.Paint += PaintAccounts;
+            usageCard.Paint += PaintUsage;
+            footer.Paint += delegate(object sender, PaintEventArgs e) { DrawSurface(e.Graphics, footer); };
+            quotaDetails.Paint += PaintWindows;
+            ConfigureSearch();
+            accounts.AccessibleName = "Accounts";
+            accountScroll = new ScrollViewport(accounts);
+            accounts.BackColor = Theme.Surface;
+            accounts.ForeColor = Theme.Ink;
+            accounts.BorderStyle = BorderStyle.None;
+            accounts.DrawMode = DrawMode.OwnerDrawFixed;
+            accounts.ItemHeight = Px(66);
+            accounts.IntegralHeight = false;
+            accounts.DisplayMember = "DisplayName";
+            accounts.DrawItem += DrawAccount;
+            int lastWidth = 0;
+            accounts.SizeChanged += delegate
+            {
+                if (lastWidth != accounts.Width) accounts.Invalidate();
+                lastWidth = accounts.Width;
+            };
+            accounts.SelectedIndexChanged += delegate { RevealAccount(); };
+            accountCard.Controls.AddRange(new Control[] { add, search, filter, accountScroll });
+            manage.AccessibleName = "Account actions";
+            manage.Font = headingFont;
+            open.Font = labelFont;
+            hints.SetToolTip(manage, "Account actions");
+            accountMenu.Items.Add("Edit alias…", null, delegate { EditAlias(); });
+            var pin = accountMenu.Items.Add("Pin account", null, delegate { TogglePin(); });
+            accountMenu.Items.Add(new ToolStripSeparator());
+            var signIn = accountMenu.Items.Add("Sign in again…", null, async delegate { await SignInAgain(); });
+            var remove = accountMenu.Items.Add("Remove shortcut…", null, delegate { RemoveSelected(); });
+            var delete = accountMenu.Items.Add("Remove local profile…", null, async delegate { await DeleteProfile(); });
+            accountMenu.Opening += delegate
+            {
+                pin.Text = SelectedProfile != null && SelectedProfile.Pinned ? "Unpin account" : "Pin account";
+                signIn.Enabled = !busy;
+                remove.Visible = delete.Visible = SelectedProfile != null && !SelectedProfile.IsDefault;
+                delete.Enabled = !refreshing;
+            };
+            manage.Click += delegate { accountMenu.Show(manage, new Point(0, manage.Height)); };
+            usageScroll = new ScrollViewport(quotaDetails);
+            usageCard.Controls.AddRange(new Control[] { selectedName, selectedStatus, manage, usageScroll });
+            footer.Controls.AddRange(new Control[] { singleWindow, modeTitle, modeDescription, open });
+            Controls.AddRange(new Control[] { currentName, settings, refresh, accountCard, usageCard, footer, status });
+            int left = 0;
+            foreach (var entry in catalog)
+            {
+                var tab = ProviderTab(entry.Name, entry.Color, entry.Service != null);
+                tab.Tag = left;
+                left += entry.Service == null ? 161 : 108;
+                Controls.Add(tab);
+            }
+            layoutReady = true;
+            ResumeLayout(true);
         }
 
-        private Control BuildProviders()
+        private int Px(int value) { return (int)Math.Round(value * scale); }
+
+        protected override void OnResizeBegin(EventArgs args)
         {
-            var bar = Table(4, 1);
-            bar.AccessibleName = "AI services";
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 115));
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 212));
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 212));
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            bar.Resize += delegate { bar.Invalidate(); };
-            bar.Paint += delegate(object sender, PaintEventArgs args)
-            {
-                using (var line = new Pen(Theme.Line))
-                    args.Graphics.DrawLine(line, 0, bar.Height - 1, bar.Width, bar.Height - 1);
-            };
-            for (int i = 0; i < catalog.Length; i++)
-            {
-                var entry = catalog[i];
-                bar.Controls.Add(ProviderTab(entry.Name, entry.Color, entry.Service != null), i, 0);
-            }
-            refresh.Anchor = AnchorStyles.Right;
-            bar.Controls.Add(refresh, 3, 0);
-            return bar;
+            revealOnRestore = SelectionVisible();
+            resizing = true;
+            base.OnResizeBegin(args);
         }
 
-        private Control ProviderTab(string name, Color tint, bool active)
+        protected override void OnResizeEnd(EventArgs args)
         {
-            var tab = new Panel
+            resizing = false;
+            base.OnResizeEnd(args);
+            if (revealOnRestore) RevealAccount();
+            UpdateCountdown();
+            Invalidate();
+        }
+
+        protected override void OnLayout(LayoutEventArgs args)
+        {
+            base.OnLayout(args);
+            if (!layoutReady || WindowState == FormWindowState.Minimized || ClientSize.Width < 1 ||
+                ClientSize == arrangedSize) return;
+            arrangedSize = ClientSize;
+            // One pass over fixed child bounds, without nested layout negotiation.
+            int w = ClientSize.Width, h = ClientSize.Height;
+            int previousInset = inset;
+            inset = Math.Max(Px(20), (w - Px(1440)) / 2);
+            if (inset != previousInset) Invalidate();
+            else Invalidate(new Rectangle(0, 0, w, Px(118)));
+            int span = w - inset * 2;
+            int left = Math.Min(Px(410), (int)(span * 0.425));
+            int right = span - left - Px(16);
+            int height = Math.Max(Px(220), h - Px(234));
+            settings.SetBounds(w - inset - Px(100), Px(17), Px(100), Px(38));
+            currentName.SetBounds(inset + Px(210), Px(32), Math.Max(Px(242), span - Px(375) - skyline.Width), Px(24));
+            foreach (Control item in Controls)
+                if (item.Tag is int) item.SetBounds(inset + Px((int)item.Tag), Px(71),
+                    Px((int)item.Tag == 0 ? 104 : 160), Px(46));
+            refresh.SetBounds(w - inset - Px(140), Px(73), Px(140), Px(37));
+            accountCard.SetBounds(inset, Px(132), left, height);
+            usageCard.SetBounds(inset + left + Px(16), Px(132), right, height);
+            add.SetBounds(left - Px(144), Px(13), Px(128), Px(36));
+            searchBox = new Rectangle(Px(16), Px(61), left - Px(157), Px(38));
+            search.SetBounds(searchBox.Left + Px(33), searchBox.Top + (searchBox.Height - search.PreferredHeight) / 2,
+                Math.Max(1, searchBox.Width - Px(43)), search.PreferredHeight);
+            filter.SetBounds(left - Px(131), Px(61), Px(115), Px(38));
+            if (!resizing) revealOnRestore = SelectionVisible();
+            accountScroll.SetBounds(Px(15), Px(110), left - Px(30), height - Px(124));
+            if (!resizing && revealOnRestore) RevealAccount();
+            manage.SetBounds(right - Px(63), Px(23), Px(43), Px(36));
+            selectedName.SetBounds(Px(21), Px(36), right - Px(96), Px(33));
+            selectedStatus.SetBounds(Px(21), Px(69), right - Px(42), Px(22));
+            usageScroll.SetBounds(Px(20), Px(102), right - Px(40), height - Px(118));
+            LayoutWindows(false);
+            footer.SetBounds(inset, h - Px(90), span, Px(66));
+            singleWindow.SetBounds(Px(16), Px(18), Px(46), Px(29));
+            modeTitle.SetBounds(Px(71), Px(10), span - Px(245), Px(23));
+            modeDescription.SetBounds(Px(71), Px(33), span - Px(245), Px(22));
+            open.SetBounds(span - Px(158), Px(13), Px(141), Px(40));
+            status.SetBounds(inset, h - Px(24), span, Px(24));
+        }
+
+        protected override void OnPaint(PaintEventArgs args)
+        {
+            base.OnPaint(args);
+            var g = args.Graphics;
+            g.Clear(Theme.Background);
+            if (args.ClipRectangle.Top > Px(118)) return;
+            g.DrawImageUnscaled(skyline, refresh.Left - Px(12) - skyline.Width, Px(117) - skyline.Height);
+            PixelArt.Avatar(g, new Rectangle(inset, Px(14), Px(44), Px(44)), 0);
+            PixelArt.Text(g, "NoGate", new Rectangle(inset + Px(56), Px(24), Px(116), Px(24)), Theme.Ink);
+            DrawText(g, "Current account", smallFont, new Rectangle(inset + Px(210), Px(12), Px(168), Px(21)), Theme.Muted);
+            using (var pen = new Pen(Theme.Line))
             {
-                Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 1),
-                AccessibleName = active ? name + " (selected)" : name + " (Coming Soon)",
-                AccessibleRole = AccessibleRole.PageTab, Enabled = active
+                g.DrawLine(pen, inset + Px(183), Px(19), inset + Px(183), Px(54));
+                g.DrawLine(pen, inset, Px(117), ClientSize.Width - inset, Px(117));
+            }
+        }
+
+        private void DrawSurface(Graphics g, Control panel)
+        {
+            g.Clear(Theme.Background);
+            Theme.Box(g, new Rectangle(1, 1, panel.Width - 3, panel.Height - 3), Px(15), Theme.Surface, Theme.Line);
+        }
+
+        private void PaintAccounts(object sender, PaintEventArgs args)
+        {
+            var g = args.Graphics;
+            DrawSurface(g, accountCard);
+            DrawText(g, "Accounts", labelFont, new Rectangle(Px(18), Px(12), Px(77), Px(37)), Theme.Ink);
+            var count = new Rectangle(Px(96), Px(20), Px(38), Px(22));
+            Theme.Box(g, count, Px(10), Theme.Raised);
+            DrawText(g, accounts.Items.Count.ToString(), smallFont, count, Theme.Muted, TextFormatFlags.HorizontalCenter);
+            Theme.Box(g, searchBox, Px(9), Theme.Raised, search.Focused ? Theme.Accent : Theme.Line);
+            using (var pen = new Pen(Theme.Muted, 1.6f * scale))
+            {
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.DrawEllipse(pen, Px(28), Px(73), Px(10), Px(10));
+                g.DrawLine(pen, Px(37), Px(82), Px(42), Px(87));
+            }
+        }
+
+        private void PaintUsage(object sender, PaintEventArgs args)
+        {
+            DrawSurface(args.Graphics, usageCard);
+            DrawText(args.Graphics, "Remaining usage", smallFont, new Rectangle(Px(21), Px(13), Px(192), Px(24)), Theme.Muted);
+        }
+
+        private Control ProviderTab(string name, Color tint, bool available)
+        {
+            var tab = new Button
+            {
+                Margin = Padding.Empty,
+                Name = name, AccessibleName = available ? name + " (selected)" : name + " (Coming Soon)",
+                Cursor = Cursors.Default, TabStop = false,
+                FlatStyle = FlatStyle.Flat, BackColor = Theme.Background,
+                AccessibleRole = AccessibleRole.PageTab, Enabled = available
             };
+            tab.FlatAppearance.BorderSize = 0;
+            tab.FlatAppearance.MouseOverBackColor = Theme.Surface;
+            tab.FlatAppearance.MouseDownBackColor = Theme.Raised;
             tab.Paint += delegate(object sender, PaintEventArgs args)
             {
                 var graphics = args.Graphics;
@@ -176,137 +286,35 @@ namespace NoGate
                             graphics.FillPath(brush, path);
                         }
                     }
-                    else
-                    {
-                        for (int i = 0; i < 12; i++)
-                        {
-                            graphics.DrawLine(pen, 0, 0, 0, -10);
-                            graphics.RotateTransform(30);
-                        }
-                    }
                 }
                 graphics.Restore(state);
                 int left = (int)(36 * scale);
                 DrawText(graphics, name, labelFont, new Rectangle(left, 0, tab.Width - left, tab.Height),
-                    active ? Theme.Accent : Theme.Ink);
-                if (active)
-                    Theme.Rounded(graphics, new Rectangle(0, tab.Height - 3, (int)(95 * scale), 3), 1, tint);
+                    available ? tint : Theme.Muted);
+                if (available)
+                    Theme.Box(graphics, new Rectangle(0, tab.Height - 3, (int)(95 * scale), 3), 1, tint);
                 else
                 {
                     int start = left + TextRenderer.MeasureText(name, labelFont).Width + (int)(4 * scale);
                     int height = (int)(23 * scale);
-                    var badge = new Rectangle(start, center - height / 2, (int)(95 * scale), height);
-                    Theme.Rounded(graphics, badge, height / 2, Theme.Raised);
-                    DrawText(graphics, "Coming Soon", smallFont, badge, Theme.Muted, TextFormatFlags.HorizontalCenter);
+                    var badge = new Rectangle(start, center - height / 2, (int)(53 * scale), height);
+                    Theme.Box(graphics, badge, height / 2, Theme.Raised);
+                    DrawText(graphics, "Soon", smallFont, badge, Theme.Muted, TextFormatFlags.HorizontalCenter);
                 }
             };
             return tab;
         }
 
-        private Control BuildAccounts()
+        private bool SelectionVisible()
         {
-            var card = new SurfacePanel { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 7, 0), Padding = new Padding(14, 11, 14, 13) };
-            var inner = Table(1, 4);
-            inner.BackColor = Theme.Surface;
-            inner.RowStyles.Add(new RowStyle(SizeType.Absolute, 47));
-            inner.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
-            inner.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-            inner.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var row = Table(2, 1);
-            row.BackColor = Theme.Surface;
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 122));
-            row.Controls.Add(TextLabel("Accounts", labelFont, Theme.Ink), 0, 0);
-            add.Anchor = AnchorStyles.Right;
-            row.Controls.Add(add, 1, 0);
-            inner.Controls.Add(row, 0, 0);
-
-            var current = new SurfacePanel { Dock = DockStyle.Fill, BackColor = Theme.Selected,
-                Margin = new Padding(0, 5, 0, 0), Padding = new Padding(14, 7, 14, 7) };
-            var labels = Table(1, 2);
-            labels.BackColor = Theme.Selected;
-            labels.RowStyles.Add(new RowStyle(SizeType.Absolute, 20));
-            labels.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            labels.Controls.Add(TextLabel("●  Current use", smallFont, Theme.Accent), 0, 0);
-            StyleLabel(currentName, labelFont, Theme.Ink);
-            currentName.Text = "Checking Codex…";
-            labels.Controls.Add(currentName, 0, 1);
-            current.Controls.Add(labels);
-            inner.Controls.Add(current, 0, 1);
-
-            accounts.AccessibleName = "Accounts";
-            accountScroll = new ScrollViewport(accounts, 9);
-            accounts.BackColor = Theme.Surface;
-            accounts.ForeColor = Theme.Ink;
-            accounts.BorderStyle = BorderStyle.None;
-            accounts.DrawMode = DrawMode.OwnerDrawFixed;
-            accounts.ItemHeight = 66;
-            accounts.IntegralHeight = false;
-            accounts.DisplayMember = "DisplayName";
-            accounts.DrawItem += DrawAccount;
-            accounts.SizeChanged += delegate { accounts.Invalidate(); };
-            accounts.SelectedIndexChanged += delegate { RevealAccount(); };
-            accountScroll.SizeChanged += delegate { RevealAccount(); };
-            inner.Controls.Add(BuildSearch(), 0, 2);
-            inner.Controls.Add(accountScroll, 0, 3);
-            card.Controls.Add(inner);
-            return card;
+            int top = accounts.Top + accounts.SelectedIndex * accounts.ItemHeight;
+            return accounts.SelectedIndex >= 0 && top >= 0 && top + accounts.ItemHeight <= accountScroll.Height;
         }
 
         private void RevealAccount()
         {
             if (accounts.SelectedIndex >= 0)
                 accountScroll.Reveal(accounts.SelectedIndex * accounts.ItemHeight, accounts.ItemHeight);
-        }
-
-        private Control BuildUsage()
-        {
-            var card = new SurfacePanel { Dock = DockStyle.Fill, Margin = new Padding(7, 0, 0, 0), Padding = new Padding(16, 13, 16, 10) };
-            var inner = Table(1, 2);
-            inner.BackColor = Theme.Surface;
-            inner.RowStyles.Add(new RowStyle(SizeType.Absolute, 75));
-            inner.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-
-            var header = Table(2, 3);
-            header.BackColor = Theme.Surface;
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            header.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 56));
-            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 19));
-            header.RowStyles.Add(new RowStyle(SizeType.Absolute, 32));
-            header.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            header.Controls.Add(TextLabel("Remaining usage", smallFont, Theme.Muted), 0, 0);
-            StyleLabel(selectedName, headingFont, Theme.Ink);
-            StyleLabel(selectedStatus, smallFont, Theme.Muted);
-            header.Controls.Add(selectedName, 0, 1);
-            header.Controls.Add(selectedStatus, 0, 2);
-
-            manage.Anchor = AnchorStyles.Right;
-            manage.AccessibleName = "Account actions";
-            manage.MinimumSize = new Size(41, 36);
-            manage.Font = headingFont;
-            hints.SetToolTip(manage, "Account actions");
-            header.Controls.Add(manage, 1, 0);
-            header.SetRowSpan(manage, 3);
-            var signIn = accountMenu.Items.Add("Sign in again…", null, async delegate { await SignInAgain(); });
-            var remove = accountMenu.Items.Add("Remove shortcut…", null, delegate { RemoveSelected(); });
-            var delete = accountMenu.Items.Add("Remove local profile…", null, async delegate { await DeleteProfile(); });
-            accountMenu.Opening += delegate
-            {
-                signIn.Enabled = !busy;
-                remove.Visible = delete.Visible = SelectedProfile != null && !SelectedProfile.IsDefault;
-                delete.Enabled = !refreshing;
-            };
-            manage.Click += delegate { accountMenu.Show(manage, new Point(0, manage.Height)); };
-            inner.Controls.Add(header, 0, 0);
-
-            usageScroll = new ScrollViewport(quotaDetails, 5);
-            quotaDetails.WrapContents = false;
-            quotaDetails.FlowDirection = FlowDirection.TopDown;
-            quotaDetails.BackColor = Theme.Surface;
-            quotaDetails.SizeChanged += delegate { ResizeQuotaDetails(); };
-            inner.Controls.Add(usageScroll, 0, 1);
-            card.Controls.Add(inner);
-            return card;
         }
 
         private void DrawAccount(object sender, DrawItemEventArgs args)
@@ -317,120 +325,143 @@ namespace NoGate
             using (var background = new SolidBrush(Theme.Surface)) args.Graphics.FillRectangle(background, bounds);
             bool selected = (args.State & DrawItemState.Selected) != 0;
             var row = new Rectangle(bounds.X + 1, bounds.Y + 2, bounds.Width - 4, bounds.Height - 7);
-            Theme.Rounded(args.Graphics, row, 10, selected ? Theme.Selected : Theme.Raised,
-                selected ? (Color?)Theme.Accent : Theme.Line);
+            Theme.Box(args.Graphics, row, 10, selected ? Theme.Selected : Theme.Surface,
+                selected ? (Color?)Theme.Accent : null);
 
-            var avatar = new Rectangle(row.X + 11, row.Y + (row.Height - 34) / 2, 34, 34);
-            Theme.Rounded(args.Graphics, avatar, 9, selected ? Theme.Accent : Theme.Surface);
-            string initial = string.IsNullOrWhiteSpace(profile.DisplayName) ? "?" : StringInfo.GetNextTextElement(profile.DisplayName).ToUpperInvariant();
-            DrawText(args.Graphics, initial, labelFont, avatar, selected ? Theme.AccentInk : Theme.Accent, TextFormatFlags.HorizontalCenter);
-            int textLeft = avatar.Right + 11;
-            int quotaWidth = 66;
+            var avatar = new Rectangle(row.X + Px(11), row.Y + (row.Height - Px(36)) / 2, Px(36), Px(36));
+            PixelArt.Avatar(args.Graphics, avatar, profile.Id.GetHashCode() & int.MaxValue);
+            int textLeft = avatar.Right + Px(11);
+            int quotaWidth = Px(66);
             int availableWidth = Math.Max(1, row.Right - textLeft - quotaWidth);
-            DrawText(args.Graphics, profile.DisplayName, labelFont, new Rectangle(textLeft, row.Y + 10, availableWidth + quotaWidth - 10, 21), Theme.Ink);
+            DrawText(args.Graphics, (profile.Pinned ? "★  " : "") + profile.DisplayName, labelFont, new Rectangle(textLeft, row.Y + Px(9), availableWidth + quotaWidth - Px(10), Px(21)), Theme.Ink);
 
             Quota quota;
             quotas.TryGetValue(profile.Id, out quota);
-            var windows = quota == null ? null : quota.Windows.Where(item => item.IsGeneral).ToList();
-            var lowest = windows == null ? null : windows.OrderBy(item => item.Remaining).FirstOrDefault();
-            string descriptor = profile.IsDefault ? "Default profile" : "Saved profile";
-            if (quota != null && (lowest == null || quota.IsRestricted)) descriptor = quota.Status;
-            if (quota != null && lowest != null && !quota.IsRestricted)
-                descriptor += "  ·  " + quota.CheckedAt.ToString("HH:mm");
-            if (duplicates.Contains(profile.Id)) descriptor = "Duplicate account";
-            DrawText(args.Graphics, descriptor, smallFont, new Rectangle(textLeft, row.Y + 30, availableWidth, 20), Theme.Muted);
+            QuotaWindow lowest = null;
+            if (quota != null)
+                foreach (var window in quota.Windows)
+                    if (window.IsGeneral && (lowest == null || window.Remaining < lowest.Remaining)) lowest = window;
+            string descriptor = Health(profile);
+            if (lowest != null) descriptor += "  ·  " + quota.CheckedAt.ToString(quota.CheckedAt.Date == DateTime.Today ? "HH:mm" : "MMM d");
+            DrawText(args.Graphics, descriptor, smallFont, new Rectangle(textLeft, row.Y + Px(31), availableWidth, Px(20)),
+                profile.Id == bestId ? Theme.Accent : Theme.Muted);
             string summary = lowest != null && !quota.IsRestricted ? lowest.Percent : "—";
-            Color color = lowest == null || quota.IsRestricted ? Theme.Muted : lowest.Remaining <= 15 ? Theme.Warning : Theme.Accent;
-            DrawText(args.Graphics, summary, labelFont, new Rectangle(row.Right - quotaWidth, row.Y + 29, quotaWidth - 11, 21),
+            Color color = lowest == null || quota.IsRestricted ? Theme.Muted : !Fresh(profile) ? Theme.Muted : lowest.Remaining <= preferences.Threshold ? Theme.Warning : Theme.Accent;
+            DrawText(args.Graphics, summary, labelFont, new Rectangle(row.Right - quotaWidth, row.Y + Px(30), quotaWidth - Px(11), Px(21)),
                 color, TextFormatFlags.Right);
         }
 
-        private Control UsageCard(QuotaWindow window)
+        private void LayoutWindows(bool reset)
         {
-            var card = new SurfacePanel { Height = 78, Margin = new Padding(0, 0, 0, 7), Padding = new Padding(12, 6, 12, 5), BackColor = Theme.Raised };
-            var content = Table(2, 3);
-            content.BackColor = Theme.Raised;
-            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            content.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 100));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 13));
-            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            content.Controls.Add(TextLabel(window.Label, labelFont, Theme.Ink), 0, 0);
-            var amount = TextLabel(window.Percent, numberFont, window.Remaining <= 15 ? Theme.Warning : Theme.Accent);
-            amount.TextAlign = ContentAlignment.MiddleRight;
-            amount.AccessibleName = window.Percent + " remaining";
-            content.Controls.Add(amount, 1, 0);
-            var meter = new Panel { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 0, 3) };
-            meter.Paint += delegate(object sender, PaintEventArgs args)
-            {
-                args.Graphics.Clear(Theme.Raised);
-                var track = new Rectangle(0, 0, meter.Width - 1, meter.Height - 1);
-                Theme.Rounded(args.Graphics, track, 3, Theme.Line);
-                int width = (int)Math.Round(track.Width * window.Remaining / 100);
-                if (width > 1)
-                    Theme.Rounded(args.Graphics, new Rectangle(track.X, track.Y, width, track.Height),
-                        3, window.Remaining <= 15 ? Theme.Warning : Theme.Accent);
-            };
-            meter.Resize += delegate { meter.Invalidate(); };
-            content.Controls.Add(meter, 0, 1);
-            content.SetColumnSpan(meter, 2);
-            string reset = window.Reset.HasValue ? "Resets " + window.Reset.Value.ToString("MMM d, HH:mm", CultureInfo.InvariantCulture) : "Reset time unavailable";
-            var info = TextLabel(reset, smallFont, Theme.Muted);
-            if (window.Reset.HasValue) resets[info] = window.Reset.Value;
-            content.Controls.Add(info, 0, 2);
-            content.SetColumnSpan(info, 2);
-            card.Controls.Add(content);
-            return card;
+            int count = loading ? 2 : displayedQuota == null ? 0 : displayedQuota.Windows.Count;
+            int extra = usageScroll.Height - Px(26) - count * Px(124);
+            int overview = !loading && count > 1 && displayedQuota.Remaining.HasValue &&
+                !displayedQuota.IsRestricted && extra >= Px(120) && usageScroll.Width >= Px(510)
+                ? Math.Min(Px(180), extra) : 0;
+            if (overviewHeight != overview) quotaDetails.Invalidate();
+            overviewHeight = overview;
+            int step = Math.Max(Px(92), Math.Min(Px(136), (usageScroll.Height - overview - Px(26)) / Math.Max(1, count)));
+            if (step != cardStep) quotaDetails.Invalidate();
+            cardStep = step;
+            usageScroll.SetExtent(overview + count * step + Px(26), reset);
         }
 
         private void UpdateQuotaDetails()
         {
-            resets.Clear();
-            quotaDetails.SuspendLayout();
-            try
-            {
-                while (quotaDetails.Controls.Count > 0) quotaDetails.Controls[0].Dispose();
-                var profile = SelectedProfile;
-                selectedName.Text = profile == null ? "No matching accounts" : profile.DisplayName;
-                hints.SetToolTip(selectedName, selectedName.Text);
-                selectedStatus.Text = "";
-                if (profile == null) return;
-                Quota quota;
-                if (!quotas.TryGetValue(profile.Id, out quota))
-                {
-                    if (refreshing)
-                    {
-                        quotaDetails.Controls.Add(new LoadingCard());
-                        quotaDetails.Controls.Add(new LoadingCard());
-                    }
-                    selectedStatus.Text = refreshing ? "Checking usage…" : "Usage not checked yet";
-                    return;
-                }
-                string plan = string.IsNullOrEmpty(quota.Plan) ? "" : quota.Plan.ToUpperInvariant() + "  ·  ";
-                selectedStatus.Text = plan + quota.Status + (duplicates.Contains(profile.Id) ? "  ·  Duplicate" : "");
-                foreach (var window in quota.Windows) quotaDetails.Controls.Add(UsageCard(window));
-                var checkedAt = TextLabel("Updated at " + quota.CheckedAt.ToString("HH:mm", CultureInfo.InvariantCulture), smallFont, Theme.Muted);
-                checkedAt.Dock = DockStyle.None;
-                checkedAt.Height = 23;
-                checkedAt.Padding = new Padding(2, 0, 0, 0);
-                quotaDetails.Controls.Add(checkedAt);
-                UpdateCountdown();
-            }
-            finally
-            {
-                Guid? selected = SelectedProfile == null ? (Guid?)null : SelectedProfile.Id;
-                int height = quotaDetails.Controls.Cast<Control>().Sum(item => item.Height + item.Margin.Vertical);
-                usageScroll.SetExtent(height, selected != usageProfile);
-                usageProfile = selected;
-                ResizeQuotaDetails();
-                quotaDetails.ResumeLayout();
-            }
+            var profile = SelectedProfile;
+            var quota = profile == null ? null : Usage(profile);
+            selectedName.Text = profile == null ? "No matching accounts" : profile.DisplayName;
+            string hint = profile != null && !profile.Masked && !string.IsNullOrEmpty(profile.Alias) && profile.Email != null
+                ? profile.Email : selectedName.Text;
+            if (hints.GetToolTip(selectedName) != hint) hints.SetToolTip(selectedName, hint);
+            string tier = quota == null || string.IsNullOrEmpty(quota.Plan) ? "" : quota.Plan.ToUpperInvariant() + "  ·  ";
+            selectedStatus.Text = profile == null ? "" : tier + Health(profile) + (profile.Id == currentId ? "  ·  Current" : "");
+            selectedStatus.ForeColor = profile != null && profile.Id == bestId ? Theme.Accent : Theme.Muted;
+            Guid? selected = profile == null ? (Guid?)null : profile.Id;
+            bool pending = profile != null && quota == null && refreshing;
+            bool muted = profile != null && !Fresh(profile);
+            if (selected == usageProfile && quota == displayedQuota && loading == pending &&
+                stale == muted && displayedThreshold == preferences.Threshold) return;
+            loading = pending;
+            displayedQuota = quota;
+            stale = muted;
+            displayedThreshold = preferences.Threshold;
+            LayoutWindows(selected != usageProfile);
+            usageProfile = selected;
+            quotaDetails.AccessibleName = quota == null ? selectedStatus.Text :
+                string.Join(", ", quota.Windows.Select(w => w.Label + " " + w.Percent + " remaining, " + ResetText(w)));
+            quotaDetails.Invalidate();
         }
 
-        private void ResizeQuotaDetails()
+        private static string ResetText(QuotaWindow window)
         {
-            int width = Math.Max(20, quotaDetails.ClientSize.Width - 2);
-            foreach (Control item in quotaDetails.Controls) item.Width = width;
+            if (!window.Reset.HasValue) return "Reset time unavailable";
+            var left = window.Reset.Value - DateTime.Now;
+            string time = left.TotalSeconds <= 0 ? "Refresh usage" :
+                (left.Days > 0 ? left.Days + "d " : "") + left.ToString(@"hh\:mm\:ss");
+            return "Resets " + window.Reset.Value.ToString("MMM d, HH:mm", CultureInfo.InvariantCulture) + "   ·   " + time;
+        }
+
+        private void UpdateCountdown()
+        {
+            if (displayedQuota == null) return;
+            for (int i = 0; i < displayedQuota.Windows.Count; i++)
+                if (displayedQuota.Windows[i].Reset.HasValue)
+                    quotaDetails.Invalidate(new Rectangle(0, overviewHeight + (i + 1) * cardStep - Px(43), quotaDetails.Width, Px(26)));
+        }
+
+        private void PaintOverview(Graphics g, int width)
+        {
+            var lowest = displayedQuota.Windows.Where(w => w.IsGeneral).OrderBy(w => w.Remaining).First();
+            Color color = stale ? Theme.Muted : lowest.Remaining <= displayedThreshold ? Theme.Warning : Theme.Accent;
+            int center = (overviewHeight - Px(12)) / 2;
+            PixelArt.Text(g, lowest.Percent, new Rectangle(Px(10), center - Px(20), Px(120), Px(40)), color, true);
+            int x = Px(164);
+            DrawText(g, "Lowest remaining quota", headingFont, new Rectangle(x, center - Px(31), width - x, Px(34)), Theme.Ink);
+            DrawText(g, lowest.Label + (stale ? "  ·  Last reading" : "  ·  General limit"), Font,
+                new Rectangle(x, center + Px(6), width - x, Px(24)), Theme.Muted);
+        }
+
+        private void PaintWindows(object sender, PaintEventArgs args)
+        {
+            var g = args.Graphics;
+            g.Clear(Theme.Surface);
+            int width = quotaDetails.Width - 2;
+            if (width < Px(120) || cardStep == 0) return;
+            int count = loading ? 2 : displayedQuota == null ? 0 : displayedQuota.Windows.Count;
+            if (overviewHeight > 0 && args.ClipRectangle.Top < overviewHeight) PaintOverview(g, width);
+            for (int index = 0; index < count; index++)
+            {
+                int top = overviewHeight + index * cardStep;
+                int bottom = top + cardStep - Px(10);
+                var box = new Rectangle(1, top, width, bottom - top);
+                if (!args.ClipRectangle.IntersectsWith(box)) continue;
+                Theme.Box(g, box, Px(12), Theme.Raised);
+                int pad = Px(16);
+                int middle = top + (bottom - top - Px(31)) / 2;
+                var track = new Rectangle(pad, bottom - Px(50), width - pad * 2, Px(14));
+                if (loading)
+                {
+                    PixelArt.Meter(g, track, 0, Theme.Muted);
+                    Theme.Box(g, new Rectangle(pad, middle - Px(6), width / 3, Px(12)), Px(5), Theme.Line);
+                    continue;
+                }
+                var window = displayedQuota.Windows[index];
+                Color color = stale || displayedQuota.IsRestricted ? Theme.Muted :
+                    window.Remaining <= displayedThreshold ? Theme.Warning : index % 2 == 0 ? Theme.Accent : Theme.Violet;
+                var title = new Rectangle(pad, top, width - Px(135), bottom - top - Px(50));
+                DrawText(g, window.Label, labelFont, title, Theme.Ink);
+                int digits = Math.Min(Px(28), Math.Max(Px(18), title.Height - Px(14)));
+                PixelArt.Text(g, window.Percent, new Rectangle(width - pad - Px(96), top + (title.Height - digits) / 2, Px(96), digits), color, true);
+                PixelArt.Meter(g, track, window.Remaining, color);
+                DrawText(g, ResetText(window), smallFont, new Rectangle(pad, bottom - Px(32), width - pad * 2, Px(23)), Theme.Muted);
+            }
+            if (displayedQuota != null)
+            {
+                string stamp = (displayedQuota.Remaining.HasValue ? "Last updated  " : "Last checked  ") +
+                    displayedQuota.CheckedAt.ToString("MMM d, HH:mm", CultureInfo.InvariantCulture);
+                DrawText(g, stamp, smallFont, new Rectangle(Px(2), overviewHeight + count * cardStep, width - Px(4), Px(26)), Theme.Muted);
+            }
         }
 
         private static void DrawText(Graphics graphics, string text, Font font, Rectangle bounds, Color color,
@@ -440,26 +471,11 @@ namespace NoGate
                 TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 
-        private static TableLayoutPanel Table(int columns, int rows)
-        {
-            var panel = new TableLayoutPanel { Dock = DockStyle.Fill, Margin = Padding.Empty, ColumnCount = columns, RowCount = rows };
-            if (columns == 1) panel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            if (rows == 1) panel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            return panel;
-        }
-
-        private static Label TextLabel(string text, Font font, Color color)
-        {
-            var label = new Label { Text = text };
-            StyleLabel(label, font, color);
-            return label;
-        }
-
         private static void StyleLabel(Label label, Font font, Color color)
         {
             label.Font = font;
             label.ForeColor = color;
-            label.Dock = DockStyle.Fill;
+            label.AutoSize = false;
             label.Margin = Padding.Empty;
             label.AutoEllipsis = true;
             label.UseMnemonic = false;

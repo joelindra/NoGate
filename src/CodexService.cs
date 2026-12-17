@@ -187,7 +187,7 @@ namespace NoGate
         public string Status;
         public bool IsRestricted;
         public DateTime CheckedAt;
-        public readonly List<QuotaWindow> Windows = new List<QuotaWindow>();
+        public List<QuotaWindow> Windows = new List<QuotaWindow>();
 
         public static Quota Missing(string status)
         {
@@ -301,7 +301,7 @@ namespace NoGate
                 input.WriteLine();
                 Call("initialize", new
                 {
-                    clientInfo = new { name = "nogate", version = "1.1.0" },
+                    clientInfo = new { name = "nogate", version = Release.Current.ToString(3) },
                     capabilities = new { experimentalApi = true }
                 });
                 input.WriteLine("{\"method\":\"initialized\"}");

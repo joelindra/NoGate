@@ -13,35 +13,27 @@ namespace NoGate
     internal sealed partial class MainWindow
     {
         private readonly TextBox search = new TextBox { BorderStyle = BorderStyle.None, BackColor = Theme.Raised,
-            ForeColor = Theme.Ink, Dock = DockStyle.Fill, AccessibleName = "Search accounts" };
+            ForeColor = Theme.Ink, AccessibleName = "Search accounts" };
         private readonly ContextMenuStrip filters = new ContextMenuStrip();
         private readonly ActionButton filter = new ActionButton("Filter / sort", false);
         private readonly HashSet<Guid> notified = new HashSet<Guid>();
         private readonly Dictionary<Guid, DateTime> closedSince = new Dictionary<Guid, DateTime>();
-        private readonly Dictionary<Label, DateTime> resets = new Dictionary<Label, DateTime>();
         private readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 1000 };
         private readonly HashSet<Guid> duplicates = new HashSet<Guid>();
         private CancellationTokenSource signingIn;
         private string plan;
         private int order;
 
-        private Control BuildSearch()
+        private void ConfigureSearch()
         {
-            var row = Table(2, 1);
-            row.BackColor = Theme.Surface;
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            row.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 116));
-            var box = new SurfacePanel { BackColor = Theme.Raised, Dock = DockStyle.Fill,
-                Padding = new Padding(12, 10, 9, 4), Margin = new Padding(0, 7, 7, 0) };
-            box.Controls.Add(search);
+            search.Enter += delegate { accountCard.Invalidate(searchBox); };
+            search.Leave += delegate { accountCard.Invalidate(searchBox); };
             search.HandleCreated += delegate { SendMessage(search.Handle, 0x1501, new IntPtr(1), "Search accounts"); };
             search.TextChanged += delegate { ApplyFilter(); };
-            filter.Anchor = AnchorStyles.Right;
-            filter.Margin = new Padding(0, 7, 0, 0);
             filter.Click += delegate
             {
                 while (filters.Items.Count > 0) filters.Items[0].Dispose();
-                var sortNames = new[] { "Original order", "Email A–Z", "Most quota left", "Least quota left" };
+                var sortNames = new[] { "Original order", "Name A–Z", "Most quota left", "Least quota left" };
                 for (int i = 0; i < sortNames.Length; i++)
                 {
                     int value = i;
@@ -59,9 +51,6 @@ namespace NoGate
                 }
                 filters.Show(filter, new Point(0, filter.Height));
             };
-            row.Controls.Add(box, 0, 0);
-            row.Controls.Add(filter, 1, 0);
-            return row;
         }
 
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
@@ -81,19 +70,20 @@ namespace NoGate
 
         private Profile[] VisibleProfiles()
         {
-            var rows = profiles.Where(p => p.DisplayName.IndexOf(search.Text.Trim(), StringComparison.OrdinalIgnoreCase) >= 0 &&
+            var rows = profiles.Where(p => (p.DisplayName.IndexOf(search.Text.Trim(), StringComparison.OrdinalIgnoreCase) >= 0 ||
+                (!p.Masked && p.Email != null && p.Email.IndexOf(search.Text.Trim(), StringComparison.OrdinalIgnoreCase) >= 0)) &&
                 (plan == null || (Usage(p) != null && Usage(p).Plan == plan)));
             if (order == 1) rows = rows.OrderBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase);
             else if (order >= 2)
                 rows = rows.OrderBy(p => Usage(p) == null || !Usage(p).Remaining.HasValue)
                     .ThenBy(p => Usage(p) == null ? null : Usage(p).Remaining * (order == 2 ? -1 : 1));
-            return rows.ToArray();
+            return rows.OrderByDescending(p => p.Pinned).ToArray();
         }
 
         private void UpdateDuplicates()
         {
             duplicates.Clear();
-            foreach (var group in profiles.Where(p => !string.IsNullOrEmpty(p.Email) && Usage(p) != null)
+            foreach (var group in profiles.Where(p => !cached.Contains(p.Id) && !string.IsNullOrEmpty(p.Email) && Usage(p) != null)
                 .GroupBy(p => p.Email.Trim() + "\n" + Usage(p).Workspace, StringComparer.OrdinalIgnoreCase))
             {
                 foreach (var extra in group.OrderByDescending(p => p.Id == currentId)
@@ -104,23 +94,11 @@ namespace NoGate
 
         private void CheckAlert(Profile profile, Quota result)
         {
-            if (!preferences.Alerts || !result.Remaining.HasValue || duplicates.Contains(profile.Id)) return;
+            if (!preferences.Alerts || result.IsRestricted || !result.Remaining.HasValue || duplicates.Contains(profile.Id)) return;
             if (result.Remaining.Value > preferences.Threshold) notified.Remove(profile.Id);
             else if (notified.Add(profile.Id))
                 tray.ShowBalloonTip(5000, "Low Codex quota", profile.DisplayName + " has " +
                     Math.Floor(result.Remaining.Value) + "% remaining.", ToolTipIcon.Warning);
-        }
-
-        private void UpdateCountdown()
-        {
-            foreach (var pair in resets)
-            {
-                var left = pair.Value - DateTime.Now;
-                string remaining = left.TotalSeconds <= 0 ? "Refresh usage" :
-                    (left.Days > 0 ? left.Days + "d " : "") + left.ToString(@"hh\:mm\:ss");
-                pair.Key.Text = "Resets " + pair.Value.ToString("MMM d, HH:mm", System.Globalization.CultureInfo.InvariantCulture)
-                    + "   ·   " + remaining;
-            }
         }
 
         private async Task SignInAgain()
@@ -132,13 +110,15 @@ namespace NoGate
                     "? Completing sign-in will replace this profile’s current login.", "Sign in again",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             busy = true;
+            quotaGeneration++;
             UpdateButtons();
             status.Text = "Complete sign-in in your browser. Press Esc to cancel.";
             signingIn = new CancellationTokenSource();
             try
             {
                 var token = signingIn.Token;
-                await Task.Run(delegate { lock (store.Session) provider.SignIn(profile, token); });
+                await writer.StartNew(() => provider.SignIn(profile, token));
+                ForgetReading(profile);
                 status.Text = "Sign-in complete. Refreshing usage…";
             }
             catch (InvalidOperationException error) { status.Text = error.Message; }
@@ -154,7 +134,7 @@ namespace NoGate
             await RefreshQuotas(profile.Id);
         }
 
-        private async Task<bool> CleanupCancelled(Profile profile)
+        private async Task<bool> CleanupCancelled(Profile profile, int generation)
         {
             try
             {
@@ -165,6 +145,7 @@ namespace NoGate
                 }
             }
             catch (Exception) { return false; }
+            if (IsDisposed || busy || generation != quotaGeneration) return false;
             DateTime first;
             if (!closedSince.TryGetValue(profile.Id, out first))
             {
@@ -173,7 +154,7 @@ namespace NoGate
             }
             if ((DateTime.UtcNow - first).TotalSeconds < 30) return false;
             bool cancelled;
-            try { cancelled = await Task.Run(delegate { lock (store.Session) return provider.ClearCancelledLogin(profile); }); }
+            try { cancelled = await writer.StartNew(() => generation == quotaGeneration && provider.ClearCancelledLogin(profile)); }
             catch (Exception) { return false; }
             if (busy || IsDisposed || !cancelled || !profiles.Contains(profile)) return false;
             var remaining = profiles.Where(p => p != profile).ToList();
@@ -187,11 +168,12 @@ namespace NoGate
         {
             if (busy) return;
             busy = true;
+            quotaGeneration++;
             UpdateButtons();
             var registered = profiles.ToArray();
             try
             {
-                int closed = await Task.Run(delegate { lock (store.Session) return provider.CleanupIdle(registered); });
+                int closed = await writer.StartNew(() => provider.CleanupIdle(registered));
                 status.Text = "Idle Codex processes closed: " + closed + ".";
                 tray.ShowBalloonTip(3000, "NoGate", status.Text, ToolTipIcon.Info);
             }
@@ -208,10 +190,11 @@ namespace NoGate
                 "Remove local profile", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             busy = true;
+            quotaGeneration++;
             UpdateButtons();
             try
             {
-                await Task.Run(delegate { lock (store.Session) provider.CheckRemovable(profile); });
+                await writer.StartNew(() => provider.CheckRemovable(profile));
                 string directory = store.ProfileDirectory(profile);
                 if (Directory.Exists(directory))
                 {

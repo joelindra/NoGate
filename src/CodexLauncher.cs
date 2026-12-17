@@ -9,6 +9,7 @@ using System.Management;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 
 namespace NoGate
@@ -48,14 +49,21 @@ namespace NoGate
             }
             else
             {
-                RunPackageCommand("Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') " +
+                var apps = InstalledApps.Current;
+                if (apps != null && !string.IsNullOrEmpty(apps.CodexAppId) && File.Exists(apps.Codex) &&
+                    (string.IsNullOrEmpty(manual) || string.Equals(manual, apps.Codex, StringComparison.OrdinalIgnoreCase)))
+                {
+                    using (Process.Start(new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),
+                        "explorer.exe"), @"shell:AppsFolder\" + apps.CodexAppId) { UseShellExecute = false })) { }
+                }
+                else RunPackageCommand("Start-Process -FilePath (Join-Path $env:SystemRoot 'explorer.exe') " +
                     "-ArgumentList ('shell:AppsFolder\\' + $package.PackageFamilyName + '!' + $app.Id)");
             }
 
             var timeout = Stopwatch.StartNew();
             do
             {
-                Thread.Sleep(400);
+                Thread.Sleep(timeout.ElapsedMilliseconds < 3000 ? 110 : 400);
                 window = FindWindow(data);
                 if (window != IntPtr.Zero) return window;
             }
@@ -161,12 +169,12 @@ namespace NoGate
         {
             if (store.Session.Pending) return null;
             var windows = new Dictionary<IntPtr, Guid>();
+            var running = ScanDesktop();
             foreach (var profile in profiles)
             {
-                string data = profile.IsDefault ? null : Path.Combine(store.ProfileDirectory(profile), "desktop");
-                IntPtr handle = FindWindow(data);
-                if (handle != IntPtr.Zero)
-                    windows[handle] = profile.IsDefault ? store.Session.Active : profile.Id;
+                DesktopProcess process;
+                if (running.TryGetValue(DataKey(profile), out process) && process.Handle != IntPtr.Zero)
+                    windows[process.Handle] = profile.IsDefault ? store.Session.Active : profile.Id;
             }
             if (windows.Count == 0) return null;
 
@@ -293,8 +301,28 @@ namespace NoGate
 
         private static IntPtr FindWindow(string data, out bool running, out int processId)
         {
-            running = false;
-            processId = 0;
+            DesktopProcess process;
+            running = ScanDesktop().TryGetValue(data ?? "", out process);
+            processId = running ? process.Id : 0;
+            return running ? process.Handle : IntPtr.Zero;
+        }
+
+        private sealed class DesktopProcess
+        {
+            public int Id;
+            public IntPtr Handle;
+        }
+
+        private string DataKey(Profile profile)
+        {
+            return profile.IsDefault ? "" : Path.Combine(store.ProfileDirectory(profile), "desktop");
+        }
+
+        // WMI enumerates every process for each query. Take a single snapshot per
+        // phase and recheck live processes before closing or moving a session.
+        private static Dictionary<string, DesktopProcess> ScanDesktop()
+        {
+            var snapshot = new Dictionary<string, DesktopProcess>(StringComparer.OrdinalIgnoreCase);
             int sessionId;
             using (var self = Process.GetCurrentProcess()) sessionId = self.SessionId;
             string query = "SELECT ProcessId, ExecutablePath, CommandLine FROM Win32_Process " +
@@ -311,16 +339,17 @@ namespace NoGate
                         string commandLine = item["CommandLine"] as string;
                         if (executable == null || commandLine == null ||
                             (!string.Equals(executable, CodexRpc.DesktopPath, StringComparison.OrdinalIgnoreCase) &&
-                                !IsStoreDesktop(executable)) ||
-                            !MatchesProfile(CommandArguments(commandLine), data)) continue;
+                                !IsStoreDesktop(executable))) continue;
+                        string key = DesktopKey(CommandArguments(commandLine));
+                        if (key == null) continue;
 
                         try
                         {
                             using (var process = Process.GetProcessById(Convert.ToInt32(item["ProcessId"])))
                             {
-                                running = true;
-                                processId = process.Id;
-                                if (process.MainWindowHandle != IntPtr.Zero) return process.MainWindowHandle;
+                                var handle = process.MainWindowHandle;
+                                if (handle != IntPtr.Zero || !snapshot.ContainsKey(key))
+                                    snapshot[key] = new DesktopProcess { Id = process.Id, Handle = handle };
                             }
                         }
                         catch (ArgumentException) { }
@@ -328,23 +357,23 @@ namespace NoGate
                     }
                 }
             }
-            return IntPtr.Zero;
+            return snapshot;
         }
 
-        private static bool MatchesProfile(string[] arguments, string data)
+        internal static string DesktopKey(string[] arguments)
         {
-            string actualData = null;
+            string actualData = "";
             for (int index = 1; index < arguments.Length; index++)
             {
                 string argument = arguments[index];
-                if (argument.StartsWith("--type=", StringComparison.OrdinalIgnoreCase)) return false;
+                if (argument.StartsWith("--type=", StringComparison.OrdinalIgnoreCase)) return null;
                 if (argument.StartsWith(DataArgument, StringComparison.OrdinalIgnoreCase))
                     actualData = argument.Substring(DataArgument.Length);
                 else if (argument.Equals("--user-data-dir", StringComparison.OrdinalIgnoreCase) &&
                     index + 1 < arguments.Length)
                     actualData = arguments[++index];
             }
-            return StringComparer.OrdinalIgnoreCase.Equals(actualData, data);
+            return actualData;
         }
 
         private static string[] CommandArguments(string commandLine)
@@ -393,7 +422,8 @@ namespace NoGate
         public void Recover(Profile[] profiles)
         {
             if (!store.Session.Pending) return;
-            if (store.StoredProfiles(profiles).Concat(profiles.Where(p => p.IsDefault)).Any(IsRunning))
+            var running = ScanDesktop();
+            if (store.StoredProfiles(profiles).Concat(profiles.Where(p => p.IsDefault)).Any(p => running.ContainsKey(DataKey(p))))
                 throw new InvalidOperationException("Quit Codex Desktop and retry to recover the interrupted switch.");
             store.Session.Recover();
         }
@@ -421,27 +451,42 @@ namespace NoGate
             {
                 if (singleWindow)
                 {
-                    foreach (var profile in store.StoredProfiles(profiles)) CheckIdle(profile);
-                    CloseOtherProfiles(profiles);
+                    var running = ScanDesktop();
+                    var others = RunningProfiles(profiles, running);
+                    foreach (var profile in others) CheckIdle(profile);
+                    foreach (var profile in others) CloseProfile(profile);
+                    DesktopProcess current;
+                    if (running.TryGetValue("", out current) && current.Handle != IntPtr.Zero && others.Length == 0)
+                        return current.Handle;
                 }
                 return Open(main);
             }
 
             report("Verifying the selected account…");
-            string expected = CodexService.FileSessionIdentity(sessions.AccountHome(selected.Id), true);
+            // Distinct homes can be verified in parallel. Both checks must finish
+            // before any window is closed or a sign-in is moved.
+            string incomingHome = sessions.AccountHome(selected.Id);
+            string outgoingHome = sessions.AccountHome(sessions.Active);
+            var incoming = Task.Run(() => CodexService.FileSessionIdentity(incomingHome, true));
+            var outgoing = Task.Run(() => CodexService.FileSessionIdentity(outgoingHome));
+            Task.WhenAll(incoming, outgoing).GetAwaiter().GetResult();
+            string expected = incoming.Result;
             if (expected == null)
                 throw new InvalidOperationException("Complete sign-in before switching. Use Sign in again in the account menu.");
-            CodexService.FileSessionIdentity(sessions.AccountHome(sessions.Active));
             report("Checking for active tasks…");
-            CheckIdle(main);
-            foreach (var profile in store.StoredProfiles(profiles)) CheckIdle(profile);
-            bool restore = IsRunning(main);
+            var before = ScanDesktop();
+            bool restore = before.ContainsKey("");
+            if (restore) CheckIdle(main);
+            foreach (var profile in RunningProfiles(profiles, before)) CheckIdle(profile);
             report("Closing Codex windows…");
             CloseProfile(main);
             try
             {
-                CloseOtherProfiles(profiles);
-                if (IsRunning(main) || IsRunning(selected))
+                var after = ScanDesktop();
+                var others = RunningProfiles(profiles, after);
+                foreach (var profile in others) CloseProfile(profile);
+                if (others.Length > 0) after = ScanDesktop();
+                if (after.ContainsKey("") || after.ContainsKey(DataKey(selected)))
                     throw new InvalidOperationException("Codex restarted during the switch. Please retry.");
                 report("Switching accounts…");
                 sessions.BeginSwitch(selected.Id);
@@ -472,10 +517,9 @@ namespace NoGate
                 throw new InvalidOperationException("Codex could not confirm the selected account in the main profile.");
         }
 
-        private void CloseOtherProfiles(IEnumerable<Profile> profiles)
+        private Profile[] RunningProfiles(IEnumerable<Profile> profiles, Dictionary<string, DesktopProcess> running)
         {
-            foreach (var profile in store.StoredProfiles(profiles))
-                CloseProfile(profile);
+            return store.StoredProfiles(profiles).Where(p => running.ContainsKey(DataKey(p))).ToArray();
         }
 
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, SetLastError = true)]

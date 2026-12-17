@@ -28,8 +28,7 @@ namespace NoGate
         {
             return new[] {
                 new ProviderEntry { Name = "Codex", Color = Theme.Accent, Service = new CodexProvider(store) },
-                new ProviderEntry { Name = "Gemini", Color = Color.FromArgb(153, 178, 255) },
-                new ProviderEntry { Name = "Claude", Color = Color.FromArgb(242, 155, 119) }
+                new ProviderEntry { Name = "Gemini", Color = Color.FromArgb(153, 178, 255) }
             };
         }
     }

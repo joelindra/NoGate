@@ -29,7 +29,7 @@ function Start-NoGateBuild {
 try {
     & $compiler /nologo /target:winexe "/win32icon:$icon" "/resource:$icon,NoGate.ico" /optimize+ /warnaserror+ "/out:$staged" `
         /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
-        /reference:System.Management.dll /reference:System.Runtime.Serialization.dll `
+        /reference:System.Security.dll /reference:System.Management.dll /reference:System.Runtime.Serialization.dll `
         /reference:Microsoft.VisualBasic.dll /reference:System.Web.Extensions.dll $sources
     if ($LASTEXITCODE -ne 0) { throw "The build failed with exit code $LASTEXITCODE." }
 

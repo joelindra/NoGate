@@ -1,5 +1,5 @@
 using System;
-using System.Drawing;
+using System.Collections.Generic;
 using System.IO;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
@@ -15,14 +15,22 @@ namespace NoGate
         public int Minutes { get; set; }
         public bool MinimizeToTray { get; set; }
 
+        public bool ResetAlerts { get; set; }
+        public bool DynamicIcon { get; set; }
+        public bool CheckUpdates { get; set; }
+        public Dictionary<string, string> Aliases { get; set; }
+        public List<string> Pins { get; set; }
+
         public string CodexPath { get; set; }
         public string GeminiPath { get; set; }
-        public string ClaudePath { get; set; }
 
         public Preferences()
         {
+            DynamicIcon = true;
+            Aliases = new Dictionary<string, string>();
+            Pins = new List<string>();
             Threshold = 15;
-            Minutes = 10;
+            Minutes = 1;
         }
 
         public static Preferences Load(string path)
@@ -34,7 +42,8 @@ namespace NoGate
             catch (InvalidOperationException) { return new Preferences { MaskEmails = true }; }
             if (settings == null || settings.Minutes < 1 || settings.Minutes > 120 ||
                 settings.Threshold < 1 || settings.Threshold > 100) return new Preferences();
-            settings.Minutes = Math.Max(5, settings.Minutes);
+            if (settings.Aliases == null) settings.Aliases = new Dictionary<string, string>();
+            if (settings.Pins == null) settings.Pins = new List<string>();
             return settings;
         }
 
@@ -60,12 +69,21 @@ namespace NoGate
         private void ApplyPreferences()
         {
             CodexRpc.DesktopPath = preferences.CodexPath;
-            foreach (var profile in profiles) profile.Masked = preferences.MaskEmails;
+            foreach (var profile in profiles)
+            {
+                string key = profile.Id.ToString("N");
+                string alias;
+                preferences.Aliases.TryGetValue(key, out alias);
+                profile.Alias = alias;
+                profile.Pinned = preferences.Pins.Contains(key);
+                profile.Masked = preferences.MaskEmails;
+            }
+            UpdateTrayIcon();
         }
 
         private void EditPreferences()
         {
-            if (busy) return;
+            if (busy || !Enabled) return;
             try
             {
                 bool wasEnabled;
@@ -79,7 +97,9 @@ namespace NoGate
                     updated.Save(store.SettingsPath);
                     preferences = updated;
                     ApplyPreferences();
+                    Recommend();
                     notified.Clear();
+                    CheckForUpdate(false);
                     search.Clear();
                     ReloadList(SelectedProfile == null ? Guid.Empty : SelectedProfile.Id);
                     ShowCurrentAccount();
