@@ -1,17 +1,12 @@
 using System;
 using System.Drawing;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
 namespace NoGate
 {
     internal sealed partial class MainWindow
     {
-        private readonly ContextMenuStrip quickMenu = new ContextMenuStrip();
-        private Icon quotaIcon;
-        private Color badge;
-
         private void SaveAccountOptions(Profile profile, string alias, bool pinned)
         {
             string key = profile.Id.ToString("N");
@@ -31,6 +26,108 @@ namespace NoGate
             search.Clear();
             ReloadList(profile.Id);
             ShowCurrentAccount();
+            UpdateOverview();
+        }
+
+        private string groupFilter;
+
+        private string GroupName(Profile profile)
+        {
+            string group;
+            return !preferences.MaskEmails && preferences.Groups.TryGetValue(profile.Id.ToString("N"), out group) &&
+                ProfileStore.IsValidName(group) ? group : "";
+        }
+
+        private string[] GroupNames()
+        {
+            return profiles.Select(GroupName).Where(s => s.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase).OrderBy(s => s).ToArray();
+        }
+
+        private int AvatarSeed(Profile profile)
+        {
+            int seed;
+            return preferences.Avatars.TryGetValue(profile.Id.ToString("N"), out seed) && seed >= 0 && seed < 25
+                ? seed : profile.Id.GetHashCode() & int.MaxValue;
+        }
+
+        private void EditAppearance()
+        {
+            var profile = SelectedProfile;
+            if (profile == null || busy) return;
+            string key = profile.Id.ToString("N");
+            using (var dialog = new Form { Text = "Group & avatar", Icon = Icon, Font = Font,
+                ClientSize = new Size(Px(420), Px(332)), FormBorderStyle = FormBorderStyle.FixedDialog,
+                AutoScaleMode = AutoScaleMode.None, StartPosition = FormStartPosition.CenterParent,
+                BackColor = Theme.Background, ForeColor = Theme.Ink, ShowInTaskbar = false,
+                MaximizeBox = false, MinimizeBox = false })
+            {
+                var label = new Label();
+                StyleLabel(label, labelFont, Theme.Ink);
+                label.Text = preferences.MaskEmails ? "Groups hidden in privacy mode" : "Group   ·   Choose or type a name";
+                label.SetBounds(Px(20), Px(12), Px(378), Px(27));
+                var field = new ComboBox { AccessibleName = "Group", MaxLength = 32, BackColor = Theme.Raised,
+                    ForeColor = Theme.Ink, FlatStyle = FlatStyle.Flat, Enabled = !preferences.MaskEmails };
+                field.Items.AddRange(new[] { "Personal", "Work", "Project" }.Concat(GroupNames())
+                    .Distinct(StringComparer.OrdinalIgnoreCase).ToArray());
+                field.Text = GroupName(profile);
+                field.SetBounds(Px(20), Px(44), Px(380), Px(30));
+                int choice = preferences.Avatars.ContainsKey(key) ? AvatarSeed(profile) % 25 : -1;
+                var icons = new ListBox { AccessibleName = "Pixel avatar", DrawMode = DrawMode.OwnerDrawFixed,
+                    BackColor = Theme.Surface, BorderStyle = BorderStyle.None, IntegralHeight = false,
+                    MultiColumn = true, ColumnWidth = Px(76), ItemHeight = Px(36) };
+                icons.SetBounds(Px(20), Px(84), Px(380), Px(182));
+                for (int i = 0; i < 25; i++) icons.Items.Add("Avatar " + (i + 1));
+                icons.DrawItem += delegate(object sender, DrawItemEventArgs e)
+                {
+                    if (e.Index < 0) return;
+                    bool selected = (e.State & DrawItemState.Selected) != 0;
+                    Theme.Box(e.Graphics, e.Bounds, 4, selected ? Theme.Selected : Theme.Surface, selected ? Theme.Accent : Theme.Surface);
+                    PixelArt.Avatar(e.Graphics, new Rectangle(e.Bounds.X + (e.Bounds.Width - Px(30)) / 2,
+                        e.Bounds.Y + (e.Bounds.Height - Px(30)) / 2, Px(30), Px(30)), e.Index);
+                };
+                icons.SelectedIndex = choice;
+                var reset = new ActionButton("Auto avatar", false) { AutoSize = false };
+                var save = new ActionButton("Save", true) { AutoSize = false };
+                var cancel = new ActionButton("Cancel", false) { AutoSize = false, DialogResult = DialogResult.Cancel };
+                reset.SetBounds(Px(18), Px(281), Px(117), Px(39));
+                cancel.SetBounds(Px(201), Px(281), Px(92), Px(39));
+                save.SetBounds(Px(299), Px(281), Px(102), Px(39));
+                reset.Click += delegate { icons.ClearSelected(); };
+                save.Click += delegate
+                {
+                    string group = field.Text.Trim();
+                    if (group.Length > 0 && !ProfileStore.IsValidName(group)) { field.Focus(); return; }
+                    var groups = new System.Collections.Generic.Dictionary<string, string>(preferences.Groups);
+                    var avatars = new System.Collections.Generic.Dictionary<string, int>(preferences.Avatars);
+                    if (field.Enabled)
+                    {
+                        if (group.Length == 0) preferences.Groups.Remove(key);
+                        else preferences.Groups[key] = group;
+                    }
+                    if (icons.SelectedIndex < 0) preferences.Avatars.Remove(key);
+                    else preferences.Avatars[key] = icons.SelectedIndex;
+                    try { preferences.Save(store.SettingsPath); }
+                    catch (Exception)
+                    {
+                        preferences.Groups = groups;
+                        preferences.Avatars = avatars;
+                        label.Text = "Could not save changes.";
+                        return;
+                    }
+                    dialog.DialogResult = DialogResult.OK;
+                };
+                dialog.Controls.AddRange(new Control[] { label, field, icons, reset, cancel, save });
+                dialog.AcceptButton = save;
+                dialog.CancelButton = cancel;
+                PrepareDialog(dialog);
+                if (dialog.ShowDialog(this) == DialogResult.OK)
+                {
+                    if (groupFilter != null) groupFilter = GroupName(profile);
+                    ApplyFilter();
+                    UpdateQuotaRows();
+                }
+            }
         }
 
         private void TogglePin()
@@ -78,79 +175,6 @@ namespace NoGate
                 dialog.Shown += delegate { SetCaptionTheme(dialog.Handle); input.SelectAll(); };
                 return dialog.ShowDialog(this) == DialogResult.OK ? input.Text.Trim() : null;
             }
-        }
-
-        private void AddAccounts(ContextMenuStrip menu)
-        {
-            Recommend();
-            foreach (var p in profiles.OrderByDescending(p => p.Pinned).ThenByDescending(p => p.Id == bestId))
-            {
-                var q = Usage(p);
-                string name = p.DisplayName;
-                if (name.Length > 36) name = name.Substring(0, 35) + "…";
-                string remaining = q != null && q.Remaining.HasValue && !q.IsRestricted ?
-                    "  ·  " + Math.Floor(q.Remaining.Value) + "%" : "";
-                var item = new ToolStripMenuItem((p.Pinned ? "★  " : "") + name.Replace("&", "&&") + remaining +
-                    "  ·  " + Health(p)) { Enabled = !busy && Enabled, Checked = p.Id == currentId };
-                item.Click += async delegate { if (profiles.Contains(p)) await OpenProfile(p, false); };
-                menu.Items.Add(item);
-            }
-        }
-
-        private void ShowQuickSwitch()
-        {
-            while (quickMenu.Items.Count > 0) quickMenu.Items[0].Dispose();
-            AddAccounts(quickMenu);
-            quickMenu.Items.Add(new ToolStripSeparator());
-            quickMenu.Items.Add("Refresh Codex usage", null, async delegate { await RefreshQuotas(); }).Enabled = !refreshing;
-            quickMenu.Items.Add("Codex accounts", null, delegate { ShowManager(); });
-            quickMenu.Show(Cursor.Position, ToolStripDropDownDirection.AboveLeft);
-        }
-
-        [DllImport("user32.dll")]
-        private static extern bool DestroyIcon(IntPtr handle);
-
-        private void UpdateTrayIcon()
-        {
-            if (tray == null || IsDisposed) return;
-            var active = profiles.FirstOrDefault(p => p.Id == currentId);
-            var q = active == null ? null : Usage(active);
-            Color next = Color.Empty;
-            string summary = "NoGate";
-            if (offline) summary += " · Offline";
-            else if (active != null)
-            {
-                summary += " · " + Health(active);
-                if (Fresh(active) && q.Remaining.HasValue)
-                {
-                    if (!q.IsRestricted) summary += " · " + Math.Floor(q.Remaining.Value) + "%";
-                    if (preferences.DynamicIcon)
-                        next = q.IsRestricted || q.Remaining <= 0 ? Color.Tomato :
-                            q.Remaining <= preferences.Threshold ? Theme.Warning : Theme.Accent;
-                }
-            }
-            tray.Text = summary;
-            if (next == badge) return;
-            var old = quotaIcon;
-            quotaIcon = null;
-            if (!next.IsEmpty)
-            {
-                using (var bitmap = new Bitmap(32, 32))
-                using (var g = Graphics.FromImage(bitmap))
-                using (var brush = new SolidBrush(next))
-                {
-                    g.DrawIcon(brandIcon, new Rectangle(0, 0, 32, 32));
-                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                    g.FillEllipse(Brushes.Black, 15, 15, 17, 17);
-                    g.FillEllipse(brush, 17, 17, 13, 13);
-                    IntPtr handle = bitmap.GetHicon();
-                    try { quotaIcon = (Icon)Icon.FromHandle(handle).Clone(); }
-                    finally { DestroyIcon(handle); }
-                }
-            }
-            tray.Icon = quotaIcon ?? brandIcon;
-            badge = next;
-            if (old != null) old.Dispose();
         }
     }
 }

@@ -16,7 +16,7 @@ namespace NoGate
             ForeColor = Theme.Ink, AccessibleName = "Search accounts" };
         private readonly ContextMenuStrip filters = new ContextMenuStrip();
         private readonly ActionButton filter = new ActionButton("Filter / sort", false);
-        private readonly HashSet<Guid> notified = new HashSet<Guid>();
+        private readonly Dictionary<Guid, int> notified = new Dictionary<Guid, int>();
         private readonly Dictionary<Guid, DateTime> closedSince = new Dictionary<Guid, DateTime>();
         private readonly System.Windows.Forms.Timer clock = new System.Windows.Forms.Timer { Interval = 1000 };
         private readonly HashSet<Guid> duplicates = new HashSet<Guid>();
@@ -33,7 +33,7 @@ namespace NoGate
             filter.Click += delegate
             {
                 while (filters.Items.Count > 0) filters.Items[0].Dispose();
-                var sortNames = new[] { "Original order", "Name A–Z", "Most quota left", "Least quota left" };
+                var sortNames = new[] { "Manual order", "Name A–Z", "Most quota left", "Least quota left" };
                 for (int i = 0; i < sortNames.Length; i++)
                 {
                     int value = i;
@@ -49,6 +49,17 @@ namespace NoGate
                     item.Click += delegate { plan = type; ApplyFilter(); };
                     filters.Items.Add(item);
                 }
+                if (!preferences.MaskEmails && GroupNames().Length != 0)
+                {
+                    filters.Items.Add(new ToolStripSeparator());
+                    foreach (string group in new string[] { null, "" }.Concat(GroupNames()))
+                    {
+                        string text = group == null ? "All groups" : group == "" ? "Ungrouped" : "Group · " + group.Replace("&", "&&");
+                        var item = new ToolStripMenuItem(text) { Checked = string.Equals(groupFilter, group, StringComparison.OrdinalIgnoreCase) };
+                        item.Click += delegate { groupFilter = group; ApplyFilter(); };
+                        filters.Items.Add(item);
+                    }
+                }
                 filters.Show(filter, new Point(0, filter.Height));
             };
         }
@@ -58,7 +69,7 @@ namespace NoGate
 
         private void ApplyFilter()
         {
-            filter.Text = plan != null ? plan.ToUpperInvariant() : order == 0 ? "Filter / sort" : "Sorted";
+            filter.Text = groupFilter != null ? (groupFilter == "" ? "Ungrouped" : groupFilter) : plan != null ? plan.ToUpperInvariant() : order == 0 ? "Filter / sort" : "Sorted";
             ReloadList(SelectedProfile == null ? Guid.Empty : SelectedProfile.Id);
         }
 
@@ -72,7 +83,9 @@ namespace NoGate
         {
             var rows = profiles.Where(p => (p.DisplayName.IndexOf(search.Text.Trim(), StringComparison.OrdinalIgnoreCase) >= 0 ||
                 (!p.Masked && p.Email != null && p.Email.IndexOf(search.Text.Trim(), StringComparison.OrdinalIgnoreCase) >= 0)) &&
+                (groupFilter == null || string.Equals(groupFilter, GroupName(p), StringComparison.OrdinalIgnoreCase)) &&
                 (plan == null || (Usage(p) != null && Usage(p).Plan == plan)));
+            if (order == 0) rows = ManualRows(rows);
             if (order == 1) rows = rows.OrderBy(p => p.DisplayName, StringComparer.OrdinalIgnoreCase);
             else if (order >= 2)
                 rows = rows.OrderBy(p => Usage(p) == null || !Usage(p).Remaining.HasValue)
@@ -92,13 +105,25 @@ namespace NoGate
             }
         }
 
+        private static int AlertLevel(double remaining, int threshold)
+        {
+            if (remaining > threshold) return 0;
+            if (remaining <= 0) return 5;
+            if (remaining <= 1) return 4;
+            if (remaining <= 5) return 3;
+            if (remaining <= 10) return 2;
+            return 1;
+        }
+
         private void CheckAlert(Profile profile, Quota result)
         {
             if (!preferences.Alerts || result.IsRestricted || !result.Remaining.HasValue || duplicates.Contains(profile.Id)) return;
-            if (result.Remaining.Value > preferences.Threshold) notified.Remove(profile.Id);
-            else if (notified.Add(profile.Id))
-                tray.ShowBalloonTip(5000, "Low Codex quota", profile.DisplayName + " has " +
-                    Math.Floor(result.Remaining.Value) + "% remaining.", ToolTipIcon.Warning);
+            int level = AlertLevel(result.Remaining.Value, preferences.Threshold);
+            int previous;
+            notified.TryGetValue(profile.Id, out previous);
+            notified[profile.Id] = level;
+            if (level <= previous) return;
+            QueueQuotaAlert(profile, true);
         }
 
         private async Task SignInAgain()
@@ -110,7 +135,7 @@ namespace NoGate
                     "? Completing sign-in will replace this profile’s current login.", "Sign in again",
                     MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             busy = true;
-            quotaGeneration++;
+            InterruptChecks();
             UpdateButtons();
             status.Text = "Complete sign-in in your browser. Press Esc to cancel.";
             signingIn = new CancellationTokenSource();
@@ -168,7 +193,7 @@ namespace NoGate
         {
             if (busy) return;
             busy = true;
-            quotaGeneration++;
+            InterruptChecks();
             UpdateButtons();
             var registered = profiles.ToArray();
             try
@@ -190,7 +215,7 @@ namespace NoGate
                 "Remove local profile", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
             busy = true;
-            quotaGeneration++;
+            InterruptChecks();
             UpdateButtons();
             try
             {

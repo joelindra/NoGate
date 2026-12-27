@@ -22,7 +22,7 @@ namespace NoGate
         {
             get
             {
-                if (Masked) return IsDefault ? "Default account" : "Account " + Id.ToString("N").Substring(0, 5);
+                if (Masked) return IsDefault ? "Main account" : "Account " + Id.ToString("N").Substring(0, 5);
                 if (!string.IsNullOrWhiteSpace(Alias)) return Alias;
                 if (!string.IsNullOrWhiteSpace(Email)) return Email;
                 Guid oldId;

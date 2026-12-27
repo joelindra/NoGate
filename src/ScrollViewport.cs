@@ -18,7 +18,9 @@ namespace NoGate
         {
             this.content = content;
             BackColor = Theme.Surface;
-            DoubleBuffered = true;
+            // The child already buffers the visible content. Only the scroll gutter
+            // needs repainting here.
+            SetStyle(ControlStyles.Opaque, true);
 
             Controls.Add(content);
             content.MouseWheel += delegate(object sender, MouseEventArgs args)
@@ -122,6 +124,7 @@ namespace NoGate
         protected override void OnPaint(PaintEventArgs args)
         {
             base.OnPaint(args);
+            using (var brush = new SolidBrush(BackColor)) args.Graphics.FillRectangle(brush, args.ClipRectangle);
             if (Maximum == 0) return;
             bool active = hover || grab >= 0;
             int width = active ? 7 : 5;

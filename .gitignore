@@ -1,4 +1,4 @@
-# Build, publish, test and package output
+# NoGate builds, local Inno Setup tools and generated release files
 [Bb]in/
 [Oo]bj/
 [Dd]ebug/
@@ -8,7 +8,13 @@ artifacts/
 /installer/output/
 /installer/staging/
 /installer/tools/
-/installer/*.iss.user
+/SHA256SUMS.txt
+/installer/SHA256SUMS.txt
+NoGate.exe.next
+unins*.dat
+unins*.msg
+
+# Compiled binaries, packages and test results
 *.msixbundle
 *.appxbundle
 *.cab
@@ -51,19 +57,30 @@ coverage/
 *.swo
 *~
 
-# NoGate data and Codex homes copied into the checkout
+# NoGate per-user data, including files copied into a support folder
 profiles/
 default-session/
 profiles.json
-main-session.json
+profiles.json.*
 settings.json
 settings.json.*
-profiles.json.*
+window.json
+window.json.*
+main-session.json
+# Covers .mirror, .writing and temporary journal checkpoints
 main-session.json.*
 single-window
 usage.dat
 usage.dat.*
+activity.dat
+activity.dat.*
 release-check
+
+# Portable settings exports, including dated and numbered copies
+NoGate-settings*.json
+NoGate-settings*.json.*
+
+# Codex homes, account sessions and local databases
 .codex/
 .codex-global-state.*
 sessions/
@@ -83,6 +100,7 @@ secrets.json*
 *.db
 *.db-*
 *.db3
+*.db3-*
 
 # Local configuration, credentials and signing material
 .env

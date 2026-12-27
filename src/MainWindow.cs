@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
@@ -20,7 +21,7 @@ namespace NoGate
         private readonly Label status = new Label();
         private readonly Button open = new ActionButton("Open Codex", true);
         private readonly Button add = new ActionButton("+ Add account", false);
-        private readonly Button refresh = new ActionButton("Refresh usage", false);
+        private readonly ActionButton refresh = new ActionButton("Refresh usage", false);
         private readonly Timer refreshTimer = new Timer { Interval = 10000 };
         private List<Profile> profiles;
         private Guid? currentId;
@@ -34,6 +35,13 @@ namespace NoGate
         private readonly TaskFactory readers;
         private readonly TaskFactory writer;
         private volatile int quotaGeneration;
+        private System.Threading.CancellationTokenSource quotaReads;
+
+        private void InterruptChecks()
+        {
+            quotaGeneration++;
+            if (quotaReads != null) quotaReads.Cancel();
+        }
         private bool busy;
         private bool refreshing;
         private bool refreshCurrentAfterward;
@@ -54,13 +62,15 @@ namespace NoGate
             this.store = store;
             readers = SessionTasks(sessions.ConcurrentScheduler);
             writer = SessionTasks(sessions.ExclusiveScheduler);
+            preferences = Preferences.Load(store.SettingsPath);
+            Theme.Select(preferences.Palette);
             catalog = ProviderEntry.Catalog(store);
             provider = catalog.First(entry => entry.Service != null).Service;
-            preferences = Preferences.Load(store.SettingsPath);
             profiles = store.Load();
             if (!store.Session.Pending)
             {
-                var active = profiles.FirstOrDefault(p => p.Id == store.Session.Active);
+                Guid activeId = store.Session.Active;
+                var active = profiles.FirstOrDefault(p => p.Id == activeId);
                 if (active != null && active.LoginOnly)
                 {
                     active.LoginOnly = false;
@@ -69,6 +79,7 @@ namespace NoGate
                 }
             }
 
+            LoadLog();
             LoadUsage();
             UpdateDuplicates();
             ApplyPreferences();
@@ -89,10 +100,11 @@ namespace NoGate
             ForeColor = Theme.Ink;
 
             BuildLayout();
+            RestoreLayout();
             accounts.SelectedIndexChanged += delegate { UpdateButtons(); UpdateQuotaDetails(); };
             accounts.MouseDoubleClick += async delegate(object sender, MouseEventArgs args)
             {
-                if (accounts.IndexFromPoint(args.Location) != ListBox.NoMatches) await OpenProfile(SelectedProfile, false);
+                if (!CheckboxHit(accounts, args.Location) && accounts.IndexFromPoint(args.Location) != ListBox.NoMatches) await OpenProfile(SelectedProfile, false);
             };
             accounts.KeyDown += async delegate(object sender, KeyEventArgs args)
             {
@@ -109,7 +121,7 @@ namespace NoGate
                     status.Text = "Recover the previous switch before adding an account.";
                     return;
                 }
-                plan = null;
+                groupFilter = plan = null;
                 search.Clear();
                 ApplyFilter();
                 var profile = ProfileStore.NewAccount(profiles);
@@ -119,42 +131,49 @@ namespace NoGate
             };
             singleWindow.Checked = store.SingleWindow;
             singleWindow.CheckedChanged += SaveWindowMode;
-            refresh.Click += async delegate { await RefreshQuotas(); };
+            refresh.Click += async delegate
+            {
+                if (store.Session.Pending) await TryRecover();
+                if (!IsDisposed && !store.Session.Pending) await RefreshQuotas();
+            };
             clock.Tick += delegate
             {
-                if (!busy && !refreshing && Enabled && Application.OpenForms.Count == 1 && updateRequested.WaitOne(0))
+                if (!busy && !refreshing && Enabled && Application.OpenForms.Count == (MiniVisible ? 2 : 1) && updateRequested.WaitOne(0))
                 {
                     QuitNoGate();
                     return;
                 }
-                if (Visible && WindowState != FormWindowState.Minimized && !resizing) UpdateCountdown();
+                if (!refreshing && !busy) FlushLog();
+                if (Visible && WindowState != FormWindowState.Minimized && !resizing && Enabled)
+                {
+                    UpdateCountdown();
+                    UpdateResetLabel();
+                    UpdateCheckLabel();
+                    AnimateSky();
+                }
             };
             Shown += async delegate
             {
+                StartMonitoring();
                 clock.Start();
+                ConfigureHotkey();
+                UpdateAnimation();
                 CheckForUpdate(false);
                 if (!Online() || !string.IsNullOrEmpty(preferences.CodexPath))
                     await Task.Run(() => InstalledApps.Detect());
                 if (IsDisposed) return;
-                if (store.Session.Pending)
+                if (store.Session.Pending) await TryRecover();
+                if (IsDisposed) return;
+                if (!store.Session.Pending) await RefreshQuotas();
+                if (!IsDisposed)
                 {
-                    busy = true;
-                    UpdateButtons();
-                    try
-                    {
-                        var snapshot = profiles.ToArray();
-                        await writer.StartNew(() => provider.Recover(snapshot));
-                        status.Text = "Previous account restored after an interrupted switch.";
-                    }
-                    catch (Exception error) { status.Text = error.Message; }
-                    finally { busy = false; UpdateButtons(); }
+                    refreshTimer.Start();
+                    RestoreCompact();
                 }
-                await RefreshQuotas();
-                if (!IsDisposed) refreshTimer.Start();
             };
             Activated += async delegate
             {
-                if (!refreshTimer.Enabled || busy || refreshing ||
+                if (!refreshTimer.Enabled || reconnect.Enabled || busy || refreshing || recoveryDue.HasValue ||
                     DateTime.UtcNow - lastWindowCheck < TimeSpan.FromSeconds(30)) return;
                 if (!Online()) return;
                 await CheckCurrentWindow(false);
@@ -162,40 +181,55 @@ namespace NoGate
             };
             refreshTimer.Tick += async delegate
             {
-                if (busy || refreshing || resizing) return;
+                if (busy || refreshing || resizing || exiting) return;
+                if (recoveryDue.HasValue)
+                {
+                    if (DateTime.UtcNow >= recoveryDue.Value && Enabled) await TryRecover();
+                    return;
+                }
                 CheckForUpdate(false);
-                bool trayOnly = !preferences.Alerts && !preferences.ResetAlerts &&
-                    (!Visible || WindowState == FormWindowState.Minimized);
-                if ((trayOnly && !preferences.DynamicIcon) || !Online()) return;
-                if (trayOnly && !currentId.HasValue && DateTime.UtcNow - lastWindowCheck >= TimeSpan.FromMinutes(1))
-                    await CheckCurrentWindow(false);
+                if (reconnect.Enabled) return;
+                bool trayOnly = TrayOnly;
+                if ((trayOnly && !AutoEnabled && !preferences.DynamicIcon) || !Online()) return;
+                bool checkedNow = DateTime.UtcNow - lastWindowCheck >= TimeSpan.FromMinutes(1);
+                if (checkedNow) await CheckCurrentWindow(false);
                 if (IsDisposed || busy || refreshing) return;
-                if (profiles.Any(p => (!trayOnly || p.Id == currentId) && IsDue(p)))
-                    await RefreshQuotas(null, false, true, false, trayOnly);
+                if (trayOnly && !currentId.HasValue) return;
+                if (profiles.Any(p => (!trayOnly || p.Id == currentId || AutoEnabled && Included(p)) && IsDue(p)))
+                    await RefreshQuotas(null, false, true, DateTime.UtcNow - lastWindowCheck < TimeSpan.FromSeconds(15), trayOnly);
                 else
                 {
+                    if (AutoEnabled) ScheduleSwitch();
                     var previous = bestId;
                     Recommend();
                     UpdateTrayIcon();
                     if (bestId != previous) UpdateQuotaRows();
+                    else if (Visible && WindowState != FormWindowState.Minimized && !resizing) UpdateOverview();
                 }
             };
 
-            trayMenu = new ContextMenuStrip();
-            foreach (var menu in new[] { trayMenu, filters, accountMenu, quickMenu })
+            trayMenu = new ContextMenuStrip
+            {
+                ShowImageMargin = false, ShowCheckMargin = false, ShowItemToolTips = true,
+                Font = smallFont, Renderer = new TrayRenderer()
+            };
+            foreach (var menu in new[] { filters, accountMenu })
             {
                 menu.BackColor = Theme.Raised;
                 menu.ForeColor = Theme.Ink;
                 menu.Renderer = new ToolStripProfessionalRenderer(new MenuColors());
             }
-            trayMenu.Opening += delegate { BuildTrayMenu(); };
-            tray = new NotifyIcon { Text = "NoGate · AI account manager", Icon = Icon, ContextMenuStrip = trayMenu, Visible = true };
-            tray.DoubleClick += delegate { quickMenu.Close(); ShowManager(); };
-            tray.MouseClick += delegate(object sender, MouseEventArgs e)
+            trayMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e)
             {
-                if (e.Button == MouseButtons.Left && !busy && Enabled) ShowQuickSwitch();
+                BuildTrayMenu();
+                e.Cancel = false;
             };
+            // WinForms opens the context menu on right-click. Other clicks are intentionally ignored.
+            tray = new NotifyIcon { Text = "NoGate", ContextMenuStrip = trayMenu };
+            UpdateTrayIcon();
+            tray.Visible = true;
             ReloadList(Guid.Empty);
+            UpdateOverview();
             ActiveControl = accounts;
         }
 
@@ -221,12 +255,58 @@ namespace NoGate
         private void UpdateButtons()
         {
             var profile = SelectedProfile;
+            UpdateAutoControl();
+            if (mini != null) mini.RefreshRows();
+            chartButton.Enabled = !busy && profile != null;
+            privacy.Enabled = compact.Enabled = settings.Enabled = !busy;
             open.Enabled = !busy && profile != null;
             add.Enabled = !busy;
             singleWindow.Enabled = !busy;
             refresh.Enabled = !refreshing && !busy;
+            if (!refreshing) refresh.Text = recoveryDue.HasValue ? "Retry recovery" : "Refresh usage";
             manage.Visible = profile != null;
             manage.Enabled = !busy && profile != null;
+        }
+
+        private DateTime? recoveryDue;
+        private int recoveryAttempts;
+
+        private void ExplainRecovery()
+        {
+            recoveryDue = recoveryAttempts >= 4 ? DateTime.MaxValue : DateTime.UtcNow.AddSeconds(30);
+            currentId = null;
+            SetCurrentName("Recovery pending");
+            status.Text = recoveryAttempts >= 4 ? "Recovery paused. Keep all profiles intact. Quit Codex and retry recovery." :
+                "Quit Codex to restore the previous sign-in. NoGate will retry in 30 seconds.";
+            UpdateButtons();
+            UpdateTrayIcon();
+        }
+
+        private async Task TryRecover()
+        {
+            if (busy || refreshing) return;
+            busy = true;
+            InterruptChecks();
+            UpdateButtons();
+            try
+            {
+                var snapshot = profiles.ToArray();
+                await writer.StartNew(() => provider.Recover(snapshot));
+                recoveryDue = null;
+                recoveryAttempts = 0;
+                Log("Recovery", null, "Previous session restored");
+                lastRead.Clear();
+                status.Text = "Previous sign-in restored. Choose Open Codex when ready.";
+                ShowCurrentAccount();
+            }
+            catch (Exception error)
+            {
+                recoveryAttempts = error is InvalidOperationException ? recoveryAttempts + 1 : 4;
+                ExplainRecovery();
+                Log("Warning", null, "Recovery paused · " + error.GetType().Name);
+                if (error is System.IO.IOException) status.Text = "Recovery paused. Check the session files before retrying.";
+            }
+            finally { busy = false; UpdateButtons(); }
         }
 
         private void SaveWindowMode(object sender, EventArgs args)
@@ -240,6 +320,8 @@ namespace NoGate
                 MessageBox.Show(this, error.Message, "NoGate", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
+            if (!singleWindow.Checked && preferences.AutoSwitch) SetAutomatic(false);
+            UpdateAutoControl();
             status.Text = "Select an account and click Open Codex to apply this mode.";
         }
 
@@ -247,24 +329,35 @@ namespace NoGate
         {
             var profile = profiles.FirstOrDefault(p => p.Id == currentId);
             Quota quota;
-            if (profile == null) currentName.Text = "No open Codex window";
+            if (profile == null) SetCurrentName("No open Codex window");
             else if (quotas.TryGetValue(profile.Id, out quota) && quota.Status == "Sign-in required")
-                currentName.Text = "Waiting for sign-in";
-            else if (!string.IsNullOrWhiteSpace(profile.Email) || !string.IsNullOrWhiteSpace(profile.Alias)) currentName.Text = profile.DisplayName;
-            else if (!quotas.TryGetValue(profile.Id, out quota)) currentName.Text = "Checking account…";
-            else currentName.Text = "Email unavailable";
-            hints.SetToolTip(currentName, currentName.Text);
+                SetCurrentName("Waiting for sign-in");
+            else if (!string.IsNullOrWhiteSpace(profile.Email) || !string.IsNullOrWhiteSpace(profile.Alias)) SetCurrentName(profile.DisplayName, true);
+            else if (!quotas.TryGetValue(profile.Id, out quota)) SetCurrentName("Checking account…");
+            else SetCurrentName("Email unavailable");
         }
 
-        private bool IsDue(Profile profile)
+        private bool IsDue(Profile profile) { return DateTime.UtcNow >= NextCheckUtc(profile); }
+
+        private DateTime NextCheckUtc(Profile profile)
         {
             DateTime previous;
-            bool waiting = NeedsLoginCheck(profile) && Visible && WindowState != FormWindowState.Minimized;
-            int count;
+            bool waiting = NeedsLoginCheck(profile) && (MiniVisible || Visible && WindowState != FormWindowState.Minimized);
+            int count, trend;
+            trends.TryGetValue(profile.Id, out trend);
             failures.TryGetValue(profile.Id, out count);
-            return !lastRead.TryGetValue(profile.Id, out previous) ||
-                DateTime.UtcNow >= UsagePolicy.Next(previous, Usage(profile), preferences.Minutes,
-                    profile.Id == currentId, waiting, count);
+            if (!lastRead.TryGetValue(profile.Id, out previous)) return DateTime.MinValue;
+            var q = Usage(profile);
+            var next = UsagePolicy.Next(previous, q, preferences.Minutes,
+                profile.Id == currentId, waiting, count, preferences.Adaptive ? trend : 0);
+            // Keep tracking extra credits while the included quota waits for a reset.
+            if (AutoEnabled && profile.Id == currentId && Included(profile) && count == 0 &&
+                q != null && q.Remaining == 0 && !q.SpendBlocked)
+            {
+                var credits = previous.AddMinutes(preferences.Minutes);
+                if (credits < next) return credits;
+            }
+            return next;
         }
 
         private bool NeedsLoginCheck(Profile profile)
@@ -283,10 +376,21 @@ namespace NoGate
             try { active = await readers.StartNew(() => provider.Current(registered)); }
             catch (Exception)
             {
-                if (!IsDisposed && request == windowCheck) currentName.Text = "Account unavailable";
+                if (!IsDisposed && request == windowCheck)
+                {
+                    currentId = null;
+                    CancelCountdown();
+                    SetCurrentName("Account unavailable");
+                    UpdateQuotaRows();
+                }
                 return;
             }
-            if (IsDisposed || request != windowCheck || busy) return;
+            if (IsDisposed || request != windowCheck || busy || recoveryDue.HasValue) return;
+            if (currentId == active && !refreshAccount)
+            {
+                ShowCurrentAccount();
+                return;
+            }
             currentId = active;
             UpdateDuplicates();
             UpdateQuotaRows();
@@ -298,10 +402,11 @@ namespace NoGate
 
         private async Task RefreshQuotas(Guid? only = null, bool includeLogins = false, bool automatic = false, bool windowChecked = false, bool activeOnly = false)
         {
-            if (refreshing || busy) return;
+            if (refreshing || busy || recoveryDue.HasValue || IsDisposed) return;
             if (!Online()) { status.Text = "Offline. Usage checks paused."; return; }
             if (store.Session.Pending) { status.Text = "Quit Codex, then click Open Codex to recover."; return; }
             int generation = quotaGeneration;
+            quotaReads = new System.Threading.CancellationTokenSource();
             refreshing = true;
             UpdateButtons();
             refresh.Text = "Checking…";
@@ -309,17 +414,21 @@ namespace NoGate
             try
             {
                 if (!windowChecked && !only.HasValue && !includeLogins) await CheckCurrentWindow(false);
-                if (IsDisposed || busy || generation != quotaGeneration) return;
-                var queue = PendingChecks(only, includeLogins, automatic, activeOnly);
+                var queue = IsDisposed || busy || generation != quotaGeneration ? new Queue<Profile>() :
+                    PendingChecks(only, includeLogins, automatic, activeOnly);
                 // Both continuations dequeue on the UI thread. Only RPC calls run concurrently.
                 await Task.WhenAll(ReadQuotas(queue, generation), ReadQuotas(queue, generation));
             }
             finally
             {
+                quotaReads.Dispose();
+                quotaReads = null;
                 refreshing = false;
                 if (!IsDisposed)
                 {
-                    SaveUsage();
+                    if (quotaGeneration == generation || !busy) SaveUsage();
+                    if (quotaGeneration == generation) SendQuotaAlerts();
+                    else quotaAlerts.Clear();
                     if (status.Text == "Connected. Checking usage…") status.Text = "";
                     if (order != 0 || plan != null || search.TextLength > 0) ApplyFilter();
                     refresh.Text = "Refresh usage";
@@ -332,6 +441,7 @@ namespace NoGate
                 refreshCurrentAfterward = false;
                 await RefreshQuotas(currentId, true);
             }
+            else if (!IsDisposed && generation == quotaGeneration && AutoEnabled) ScheduleSwitch();
         }
 
         private Queue<Profile> PendingChecks(Guid? only, bool includeLogins, bool automatic, bool activeOnly)
@@ -339,7 +449,7 @@ namespace NoGate
             IEnumerable<Profile> pending = profiles;
             if (only.HasValue || includeLogins)
                 pending = pending.Where(p => p.Id == only || (includeLogins && p.LoginOnly && string.IsNullOrEmpty(p.Email)));
-            if (activeOnly) pending = pending.Where(p => p.Id == currentId);
+            if (activeOnly) pending = pending.Where(p => p.Id == currentId || AutoEnabled && Included(p));
             if (automatic) pending = pending.Where(IsDue);
             var selected = SelectedProfile;
             return new Queue<Profile>(pending.OrderByDescending(p => p.Id == currentId)
@@ -348,6 +458,7 @@ namespace NoGate
 
         private async Task ReadQuotas(Queue<Profile> queue, int generation)
         {
+            var token = quotaReads.Token;
             while (queue.Count > 0 && !IsDisposed && !busy && generation == quotaGeneration && Online())
             {
                 var profile = queue.Dequeue();
@@ -355,7 +466,7 @@ namespace NoGate
                 Quota result;
                 try
                 {
-                    result = await readers.StartNew(() => generation == quotaGeneration ? provider.ReadQuota(profile) : null);
+                    result = await readers.StartNew(() => generation == quotaGeneration ? provider.ReadQuota(profile, token) : null);
                 }
                 catch (Exception error)
                 {
@@ -384,42 +495,42 @@ namespace NoGate
                 AcceptReading(profile, result);
                 if (duplicates.Contains(profile.Id) && profile.LoginOnly)
                     status.Text = "Duplicate sign-in detected. Use the existing account or remove the extra shortcut.";
-                ShowCurrentAccount();
-                UpdateQuotaRows();
+                if (profile.Id == currentId) ShowCurrentAccount();
+                // Other results are painted together when the queue drains.
+                if (profile == SelectedProfile || profile.Id == currentId || profile.AwaitingLogin)
+                    UpdateQuotaRows();
+                else if (Visible)
+                {
+                    int index = accounts.Items.IndexOf(profile);
+                    if (index >= 0) accounts.Invalidate(accounts.GetItemRectangle(index));
+                }
             }
         }
 
         private void UpdateQuotaRows()
         {
             Recommend();
+            UpdateOverview();
             UpdateTrayIcon();
             accounts.Invalidate();
+            if (mini != null) mini.RefreshRows();
             UpdateQuotaDetails();
         }
 
-        private void BuildTrayMenu()
+        private async Task OpenProfile(Profile profile, bool firstLaunch, SwitchRequest request = null)
         {
-            while (trayMenu.Items.Count > 0) trayMenu.Items[0].Dispose();
-            AddAccounts(trayMenu);
-            trayMenu.Items.Add(new ToolStripSeparator());
-            var apps = InstalledApps.Current ?? new InstalledApps();
-            string gemini = string.IsNullOrEmpty(preferences.GeminiPath) ? apps.Gemini : preferences.GeminiPath;
-            if (!string.IsNullOrEmpty(gemini))
+            if (busy || profile == null || !Enabled || !profiles.Contains(profile)) return;
+            if (request == null)
             {
-                AddShortcut("Gemini", gemini);
-                trayMenu.Items.Add(new ToolStripSeparator());
+                CancelCountdown();
+                nextSwitch = DateTime.UtcNow.AddSeconds(60);
             }
-            trayMenu.Items.Add("Codex accounts", null, delegate { ShowManager(); });
-            trayMenu.Items.Add("Close idle profile processes", null, async delegate { await CleanupIdle(); }).Enabled = !busy;
-            trayMenu.Items.Add("Settings", null, delegate { EditPreferences(); }).Enabled = !busy;
-            trayMenu.Items.Add(updateLabel, null, delegate { CheckForUpdate(true); }).Enabled = !busy && !checkingUpdate && Enabled;
-            var quit = trayMenu.Items.Add("Quit NoGate", null, delegate { QuitNoGate(); });
-            quit.Enabled = !busy;
-        }
-
-        private async Task OpenProfile(Profile profile, bool firstLaunch)
-        {
-            if (busy || profile == null || !Enabled) return;
+            if (recoveryDue.HasValue)
+            {
+                if (request != null) return;
+                await TryRecover();
+                if (IsDisposed || recoveryDue.HasValue) return;
+            }
             if (!firstLaunch && duplicates.Contains(profile.Id) && profile.LoginOnly && !store.Session.Pending)
             {
                 ShowManager();
@@ -427,22 +538,38 @@ namespace NoGate
                 return;
             }
             busy = true;
-            quotaGeneration++;
+            InterruptChecks();
+            SwitchDisplay(true);
             open.Text = "Opening…";
             windowCheck++;
             refreshCurrentAfterward = false;
             pendingLogin = firstLaunch ? (Guid?)profile.Id : null;
-            if (!firstLaunch) currentName.Text = "Checking Codex…";
+            if (!firstLaunch) SetCurrentName("Checking Codex…");
             UpdateButtons();
             bool replace = !firstLaunch && singleWindow.Checked;
             var available = profiles.ToArray();
             status.UseMnemonic = false;
+            var timing = new PhaseTimer();
+            bool opened = false;
+            Log("Switch", profile.Id, request != null ? "Automatic switch requested" : firstLaunch ? "Sign-in requested" : "Open requested");
             status.Text = replace ? "Opening the main Codex window…" : "Opening " + profile.DisplayName + "…";
             try
             {
-                IProgress<string> progress = new Progress<string>(message => { if (!IsDisposed && busy) status.Text = message; });
+                int generation = quotaGeneration;
+                IProgress<string> progress = new Progress<string>(message =>
+                {
+                    if (generation == quotaGeneration) ShowPhase(message);
+                });
                 IntPtr handle = await writer.StartNew(() =>
-                    provider.Open(profile, available, replace, firstLaunch, progress.Report));
+                {
+                    timing.Next("Finding installation");
+                    return provider.Open(profile, available, replace, firstLaunch, message =>
+                    {
+                        timing.Next(message);
+                        progress.Report(message);
+                    }, request);
+                });
+                opened = true;
                 if (IsDisposed) return;
                 if (!firstLaunch && profile.LoginOnly)
                 {
@@ -459,24 +586,42 @@ namespace NoGate
                 CodexLauncher.Focus(handle);
                 status.Text = firstLaunch ? "Sign in using the separate window, then choose Open Codex." :
                     profile.DisplayName + (replace ? " is open in the main window." : " is open.");
+                if (request != null)
+                {
+                    status.Text = "Switched to " + profile.DisplayName + ". Review your chat and resume any interrupted task manually.";
+                    tray.ShowBalloonTip(6000, "Codex account switched", status.Text, ToolTipIcon.Info);
+                    if (accounts.Items.Contains(profile)) accounts.SelectedItem = profile;
+                }
                 if (firstLaunch)
                     tray.ShowBalloonTip(3000, "Sign in to Codex", status.Text, ToolTipIcon.Info);
             }
             catch (Exception error)
             {
                 if (IsDisposed) return;
-                ShowManager();
+                string cause = error is TimeoutException ? "Timed out" :
+                    error.Message.IndexOf("active", StringComparison.OrdinalIgnoreCase) >= 0 ? "Active task or session" :
+                    error.Message.IndexOf("sign in", StringComparison.OrdinalIgnoreCase) >= 0 ? "Sign-in required" :
+                    error.Message.IndexOf("quota", StringComparison.OrdinalIgnoreCase) >= 0 ? "Quota changed" : error.GetType().Name;
+                Log("Warning", profile.Id, "Open stopped · " + cause);
+                if (request == null) ShowManager();
                 status.Text = error is InvalidOperationException || error is TimeoutException ? error.Message :
                     "Could not open this profile. Check Codex and retry.";
                 hints.SetToolTip(status, status.Text);
-                tray.ShowBalloonTip(5000, "Account switch stopped", status.Text, ToolTipIcon.Warning);
+                Notify("switch-failed-" + profile.Id, "Account switch stopped", status.Text, ToolTipIcon.Warning);
             }
             finally
             {
+                timing.Next("");
+                foreach (string time in timing.Times) Log("Timing", profile.Id, time);
+                Log("Switch", profile.Id, (opened ? "Opened" : "Stopped") + " · " + timing.Milliseconds + " ms total");
                 busy = false;
-                if (!IsDisposed) { open.Text = "Open Codex"; UpdateButtons(); }
+                if (!IsDisposed) { SwitchDisplay(false); open.Text = "Open Codex"; UpdateButtons(); }
             }
-            if (!IsDisposed) await CheckCurrentWindow(true);
+            if (!IsDisposed)
+            {
+                if (store.Session.Pending) ExplainRecovery();
+                else await CheckCurrentWindow(true);
+            }
         }
 
         private void RemoveSelected()
@@ -510,13 +655,23 @@ namespace NoGate
             foreach (var removed in profiles.Except(revised))
             {
                 string key = removed.Id.ToString("N");
+                preferences.Groups.Remove(key);
+                preferences.Avatars.Remove(key);
                 preferences.Aliases.Remove(key);
                 preferences.Pins.Remove(key);
+                preferences.ManualOrder.Remove(key);
+                preferences.SwitchAccounts.Remove(key);
                 try { preferences.Save(store.SettingsPath); }
                 catch (Exception) { status.Text = "Could not clear saved alias."; }
                 ForgetReading(removed);
             }
             profiles = revised;
+            if (groupFilter != null && !profiles.Any(p => GroupName(p) == groupFilter))
+            {
+                groupFilter = null;
+                filter.Text = "Filter / sort";
+            }
+            UpdateOverview();
             UpdateDuplicates();
             Recommend();
             ReloadList(selected);
@@ -532,6 +687,7 @@ namespace NoGate
 
         private void ShowManager()
         {
+            if (mini != null) mini.Close();
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
@@ -546,21 +702,32 @@ namespace NoGate
                 Hide();
             }
             base.OnFormClosing(args);
+            if (!args.Cancel && listening) SaveLayout();
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
-                quotaGeneration++;
+                if (listening) NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
+                listening = false;
+                reconnect.Dispose();
+                InterruptChecks();
                 sessions.Complete();
                 filters.Dispose();
+                FlushLog();
                 clock.Dispose();
+                switchTimer.Dispose();
                 updateRequested.Dispose();
                 refreshTimer.Dispose();
                 tray.Dispose();
-                quickMenu.Dispose();
-                if (quotaIcon != null) quotaIcon.Dispose();
+                trayIdle.Dispose();
+                trayRobot.Dispose();
+                trayLimit.Dispose();
+                trayLow.Dispose();
+                if (mini != null) mini.Close();
+                transition.Dispose();
+                animation.Dispose();
                 trayMenu.Dispose();
                 accountMenu.Dispose();
                 hints.Dispose();

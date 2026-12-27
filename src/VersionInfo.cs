@@ -5,4 +5,4 @@ using System.Reflection;
 [assembly: AssemblyCompany("NoGate contributors")]
 [assembly: AssemblyDescription("Codex Desktop account and usage manager")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 NoGate contributors")]
-[assembly: AssemblyVersion("0.1.1.0")]
+[assembly: AssemblyVersion("0.1.4.0")]

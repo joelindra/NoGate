@@ -34,6 +34,7 @@ namespace NoGate
         private ScrollViewport usageScroll;
         private Guid? usageProfile;
         private readonly Label currentName = new Label();
+        private bool currentIdentified;
         private readonly Label selectedName = new Label();
         private readonly Label selectedStatus = new Label();
         private readonly ActionButton manage = new ActionButton("···", false);
@@ -54,10 +55,15 @@ namespace NoGate
             DoubleBuffered = true;
             SetStyle(ControlStyles.Opaque, true);
             using (var graphics = CreateGraphics()) scale = graphics.DpiX / 96f;
-            skyline = PixelArt.Skyline((int)(2 * scale));
+            skyline = PixelArt.Skyline(scale);
             MinimumSize = new Size(Px(820), Px(608));
+            settings.Glyph = PixelGlyph.Settings;
+            privacy.Glyph = PixelGlyph.Privacy;
+            compact.Glyph = PixelGlyph.Compact;
+            refresh.Glyph = PixelGlyph.Refresh;
+            currentName.AccessibleName = "Current account";
             settings.Click += delegate { EditPreferences(); };
-            currentName.Text = "Checking Codex…";
+            SetCurrentName("Checking Codex…");
             StyleLabel(currentName, labelFont, Theme.Ink);
             StyleLabel(selectedName, headingFont, Theme.Ink);
             StyleLabel(selectedStatus, smallFont, Theme.Muted);
@@ -73,7 +79,7 @@ namespace NoGate
                 label.Cursor = Cursors.Hand;
                 label.Click += delegate { if (singleWindow.Enabled) singleWindow.Checked = !singleWindow.Checked; };
             }
-            foreach (var button in new[] { settings, refresh, add, filter, manage, open })
+            foreach (var button in new[] { settings, refresh, add, filter, manage, open, privacy, compact, chartButton })
             {
                 button.AutoSize = false;
                 button.MinimumSize = Size.Empty;
@@ -83,7 +89,11 @@ namespace NoGate
             usageCard.Paint += PaintUsage;
             footer.Paint += delegate(object sender, PaintEventArgs e) { DrawSurface(e.Graphics, footer); };
             quotaDetails.Paint += PaintWindows;
+            search.BackColor = Theme.Raised;
             ConfigureSearch();
+            ConfigureDashboard();
+            ConfigureAutoSwitch();
+            ConfigureOverview();
             accounts.AccessibleName = "Accounts";
             accountScroll = new ScrollViewport(accounts);
             accounts.BackColor = Theme.Surface;
@@ -107,6 +117,7 @@ namespace NoGate
             open.Font = labelFont;
             hints.SetToolTip(manage, "Account actions");
             accountMenu.Items.Add("Edit alias…", null, delegate { EditAlias(); });
+            accountMenu.Items.Add("Group && avatar…", null, delegate { EditAppearance(); });
             var pin = accountMenu.Items.Add("Pin account", null, delegate { TogglePin(); });
             accountMenu.Items.Add(new ToolStripSeparator());
             var signIn = accountMenu.Items.Add("Sign in again…", null, async delegate { await SignInAgain(); });
@@ -114,6 +125,7 @@ namespace NoGate
             var delete = accountMenu.Items.Add("Remove local profile…", null, async delegate { await DeleteProfile(); });
             accountMenu.Opening += delegate
             {
+                accountMenu.Items[0].Enabled = !preferences.MaskEmails;
                 pin.Text = SelectedProfile != null && SelectedProfile.Pinned ? "Unpin account" : "Pin account";
                 signIn.Enabled = !busy;
                 remove.Visible = delete.Visible = SelectedProfile != null && !SelectedProfile.IsDefault;
@@ -121,7 +133,7 @@ namespace NoGate
             };
             manage.Click += delegate { accountMenu.Show(manage, new Point(0, manage.Height)); };
             usageScroll = new ScrollViewport(quotaDetails);
-            usageCard.Controls.AddRange(new Control[] { selectedName, selectedStatus, manage, usageScroll });
+            usageCard.Controls.AddRange(new Control[] { selectedName, selectedStatus, manage, chartButton, usageScroll });
             footer.Controls.AddRange(new Control[] { singleWindow, modeTitle, modeDescription, open });
             Controls.AddRange(new Control[] { currentName, settings, refresh, accountCard, usageCard, footer, status });
             int left = 0;
@@ -142,12 +154,14 @@ namespace NoGate
         {
             revealOnRestore = SelectionVisible();
             resizing = true;
+            UpdateAnimation();
             base.OnResizeBegin(args);
         }
 
         protected override void OnResizeEnd(EventArgs args)
         {
             resizing = false;
+            UpdateAnimation();
             base.OnResizeEnd(args);
             if (revealOnRestore) RevealAccount();
             UpdateCountdown();
@@ -159,25 +173,23 @@ namespace NoGate
             base.OnLayout(args);
             if (!layoutReady || WindowState == FormWindowState.Minimized || ClientSize.Width < 1 ||
                 ClientSize == arrangedSize) return;
+            int oldWidth = arrangedSize.Width;
             arrangedSize = ClientSize;
             // One pass over fixed child bounds, without nested layout negotiation.
             int w = ClientSize.Width, h = ClientSize.Height;
             int previousInset = inset;
             inset = Math.Max(Px(20), (w - Px(1440)) / 2);
             if (inset != previousInset) Invalidate();
-            else Invalidate(new Rectangle(0, 0, w, Px(118)));
+            else if (oldWidth != w)
+                Invalidate(new Rectangle(inset + Px(195), 0, w - inset - Px(195), Px(122)));
             int span = w - inset * 2;
             int left = Math.Min(Px(410), (int)(span * 0.425));
             int right = span - left - Px(16);
-            int height = Math.Max(Px(220), h - Px(234));
-            settings.SetBounds(w - inset - Px(100), Px(17), Px(100), Px(38));
-            currentName.SetBounds(inset + Px(210), Px(32), Math.Max(Px(242), span - Px(375) - skyline.Width), Px(24));
-            foreach (Control item in Controls)
-                if (item.Tag is int) item.SetBounds(inset + Px((int)item.Tag), Px(71),
-                    Px((int)item.Tag == 0 ? 104 : 160), Px(46));
-            refresh.SetBounds(w - inset - Px(140), Px(73), Px(140), Px(37));
-            accountCard.SetBounds(inset, Px(132), left, height);
-            usageCard.SetBounds(inset + left + Px(16), Px(132), right, height);
+            int height = Math.Max(Px(220), h - Px(262));
+            LayoutHeader(span);
+            LayoutOverview(span);
+            accountCard.SetBounds(inset, Px(160), left, height);
+            usageCard.SetBounds(inset + left + Px(16), Px(160), right, height);
             add.SetBounds(left - Px(144), Px(13), Px(128), Px(36));
             searchBox = new Rectangle(Px(16), Px(61), left - Px(157), Px(38));
             search.SetBounds(searchBox.Left + Px(33), searchBox.Top + (searchBox.Height - search.PreferredHeight) / 2,
@@ -186,33 +198,99 @@ namespace NoGate
             if (!resizing) revealOnRestore = SelectionVisible();
             accountScroll.SetBounds(Px(15), Px(110), left - Px(30), height - Px(124));
             if (!resizing && revealOnRestore) RevealAccount();
-            manage.SetBounds(right - Px(63), Px(23), Px(43), Px(36));
-            selectedName.SetBounds(Px(21), Px(36), right - Px(96), Px(33));
+            manage.SetBounds(right - Px(63), Px(9), Px(43), Px(32));
+            chartButton.SetBounds(right - Px(157), Px(9), Px(86), Px(32));
+            selectedName.SetBounds(Px(21), Px(42), right - Px(42), Px(29));
             selectedStatus.SetBounds(Px(21), Px(69), right - Px(42), Px(22));
             usageScroll.SetBounds(Px(20), Px(102), right - Px(40), height - Px(118));
             LayoutWindows(false);
             footer.SetBounds(inset, h - Px(90), span, Px(66));
             singleWindow.SetBounds(Px(16), Px(18), Px(46), Px(29));
-            modeTitle.SetBounds(Px(71), Px(10), span - Px(245), Px(23));
-            modeDescription.SetBounds(Px(71), Px(33), span - Px(245), Px(22));
+            autoSwitch.SetBounds(span - Px(332), Px(14), Px(168), Px(38));
+            modeTitle.SetBounds(Px(71), Px(10), span - Px(410), Px(23));
+            progressStrip.SetBounds(Px(71), Px(41), Math.Min(Px(370), span - Px(410)), Px(9));
+            modeDescription.SetBounds(Px(71), Px(33), span - Px(410), Px(22));
             open.SetBounds(span - Px(158), Px(13), Px(141), Px(40));
-            status.SetBounds(inset, h - Px(24), span, Px(24));
+            status.SetBounds(inset, h - Px(24), span - Px(291), Px(24));
+            checkStatus.SetBounds(inset + span - Px(285), h - Px(24), Px(285), Px(24));
+        }
+
+        private void LayoutHeader(int span)
+        {
+            int end = inset + span;
+            int nameWidth = Math.Min(Px(380), Math.Max(Px(238), span / 3));
+            currentName.SetBounds(inset + Px(207), Px(31), nameWidth, Px(26));
+            foreach (Control item in Controls)
+                if (item.Tag is int) item.SetBounds(inset + Px((int)item.Tag), Px(74),
+                    Px((int)item.Tag == 0 ? 104 : 160), Px(46));
+
+            int y = Px(79), h = Px(36);
+            int gap = span < Px(840) ? Px(4) : Px(10);
+            refresh.SetBounds(end - Px(150), y, Px(150), h);
+            settings.SetBounds(refresh.Left - gap - Px(103), y, Px(103), h);
+            compact.SetBounds(settings.Left - gap - Px(109), y, Px(109), h);
+            privacy.SetBounds(compact.Left - gap - Px(100), y, Px(100), h);
+        }
+
+        private void SetCurrentName(string text, bool identified = false)
+        {
+            currentIdentified = identified;
+            if (currentName.Text != text)
+            {
+                currentName.Text = text;
+                hints.SetToolTip(currentName, text);
+            }
+            InvalidateIndicator();
+        }
+
+        private void InvalidateIndicator()
+        {
+            Invalidate(new Rectangle(currentName.Left, Px(18), Px(12), Px(10)));
+        }
+
+        private Rectangle PanoramaBounds
+        {
+            get
+            {
+                int right = ClientSize.Width - inset;
+                int width = Math.Min(skyline.Width, Math.Max(0, right - currentName.Right - Px(8)));
+                return new Rectangle(right - width, 0, width, Px(70));
+            }
+        }
+
+        private void PaintPanorama(Graphics g, Rectangle area)
+        {
+            var state = g.Save();
+            g.IntersectClip(area);
+            g.DrawImageUnscaled(skyline, area.Right - skyline.Width, area.Bottom - skyline.Height);
+            if (preferences.Motion && !resizing) DrawSkyMotion(g, area);
+            // The reveal moves, while the original pixel grid stays sharp.
+            int fade = Math.Min(area.Width / 2, Px(150));
+            using (var brush = new System.Drawing.Drawing2D.LinearGradientBrush(
+                new Rectangle(area.X - 1, area.Y, fade + 2, area.Height), Theme.Background,
+                Color.FromArgb(0, Theme.Background), 0f))
+                g.FillRectangle(brush, area.X, area.Y, fade, area.Height);
+            g.Restore(state);
         }
 
         protected override void OnPaint(PaintEventArgs args)
         {
             base.OnPaint(args);
             var g = args.Graphics;
-            g.Clear(Theme.Background);
-            if (args.ClipRectangle.Top > Px(118)) return;
-            g.DrawImageUnscaled(skyline, refresh.Left - Px(12) - skyline.Width, Px(117) - skyline.Height);
-            PixelArt.Avatar(g, new Rectangle(inset, Px(14), Px(44), Px(44)), 0);
+            using (var bg = new SolidBrush(Theme.Background)) g.FillRectangle(bg, args.ClipRectangle);
+            if (!layoutReady || args.ClipRectangle.Top > Px(121)) return;
+            Rectangle panorama = PanoramaBounds;
+            if (panorama.Width > 1 && panorama.IntersectsWith(args.ClipRectangle)) PaintPanorama(g, panorama);
+            PixelArt.Avatar(g, new Rectangle(inset, Px(14), Px(44), Px(44)), 0, Theme.Accent, blinking);
             PixelArt.Text(g, "NoGate", new Rectangle(inset + Px(56), Px(24), Px(116), Px(24)), Theme.Ink);
-            DrawText(g, "Current account", smallFont, new Rectangle(inset + Px(210), Px(12), Px(168), Px(21)), Theme.Muted);
+            var indicator = !currentIdentified || switching ? Theme.Muted : offline ? Theme.Warning : Theme.Accent;
+            Theme.Box(g, new Rectangle(currentName.Left + Px(2), Px(19), Px(8), Px(8)), Px(4), indicator);
+            DrawText(g, "Current account", smallFont, new Rectangle(currentName.Left + Px(17), Px(12), Px(156), Px(21)), Theme.Muted);
             using (var pen = new Pen(Theme.Line))
             {
                 g.DrawLine(pen, inset + Px(183), Px(19), inset + Px(183), Px(54));
-                g.DrawLine(pen, inset, Px(117), ClientSize.Width - inset, Px(117));
+                g.DrawLine(pen, inset, Px(70), ClientSize.Width - inset, Px(70));
+                g.DrawLine(pen, inset, Px(120), ClientSize.Width - inset, Px(120));
             }
         }
 
@@ -260,6 +338,7 @@ namespace NoGate
             tab.FlatAppearance.MouseDownBackColor = Theme.Raised;
             tab.Paint += delegate(object sender, PaintEventArgs args)
             {
+                if (available) tint = Theme.Accent;
                 var graphics = args.Graphics;
                 int center = tab.Height / 2;
                 float scale = graphics.DpiX / 96f;
@@ -292,7 +371,7 @@ namespace NoGate
                 DrawText(graphics, name, labelFont, new Rectangle(left, 0, tab.Width - left, tab.Height),
                     available ? tint : Theme.Muted);
                 if (available)
-                    Theme.Box(graphics, new Rectangle(0, tab.Height - 3, (int)(95 * scale), 3), 1, tint);
+                    Theme.Box(graphics, new Rectangle(0, tab.Height - 3, tab.Width, 3), 1, tint);
                 else
                 {
                     int start = left + TextRenderer.MeasureText(name, labelFont).Width + (int)(4 * scale);
@@ -319,9 +398,12 @@ namespace NoGate
 
         private void DrawAccount(object sender, DrawItemEventArgs args)
         {
-            if (args.Index < 0 || args.Index >= accounts.Items.Count) return;
-            var profile = (Profile)accounts.Items[args.Index];
-            var bounds = new Rectangle(args.Bounds.X, args.Bounds.Y, accounts.ClientSize.Width, args.Bounds.Height);
+            var list = (ListBox)sender;
+            if (args.Index < 0 || args.Index >= list.Items.Count) return;
+            var viewport = list.Parent as ScrollViewport;
+            if (viewport != null && (args.Bounds.Bottom + list.Top <= 0 || args.Bounds.Top + list.Top >= viewport.Height)) return;
+            var profile = (Profile)list.Items[args.Index];
+            var bounds = new Rectangle(args.Bounds.X, args.Bounds.Y, list.ClientSize.Width, args.Bounds.Height);
             using (var background = new SolidBrush(Theme.Surface)) args.Graphics.FillRectangle(background, bounds);
             bool selected = (args.State & DrawItemState.Selected) != 0;
             var row = new Rectangle(bounds.X + 1, bounds.Y + 2, bounds.Width - 4, bounds.Height - 7);
@@ -329,11 +411,17 @@ namespace NoGate
                 selected ? (Color?)Theme.Accent : null);
 
             var avatar = new Rectangle(row.X + Px(11), row.Y + (row.Height - Px(36)) / 2, Px(36), Px(36));
-            PixelArt.Avatar(args.Graphics, avatar, profile.Id.GetHashCode() & int.MaxValue);
+            var reading = Usage(profile);
+            bool low = Fresh(profile) && reading != null && (reading.IsRestricted || reading.Remaining <= preferences.Threshold);
+            Color health = HealthColor(profile);
+            PixelArt.Avatar(args.Graphics, avatar, AvatarSeed(profile),
+                low || !Fresh(profile) ? (Color?)health : null, blinking && selected, low);
+            if (profile.Id == currentId) Theme.Box(args.Graphics, new Rectangle(row.X + 2, row.Y + Px(14), Px(3), Px(31)), 0, Theme.Accent);
+            DrawCheckbox(args.Graphics, row, profile);
             int textLeft = avatar.Right + Px(11);
             int quotaWidth = Px(66);
             int availableWidth = Math.Max(1, row.Right - textLeft - quotaWidth);
-            DrawText(args.Graphics, (profile.Pinned ? "★  " : "") + profile.DisplayName, labelFont, new Rectangle(textLeft, row.Y + Px(9), availableWidth + quotaWidth - Px(10), Px(21)), Theme.Ink);
+            DrawText(args.Graphics, (profile.Pinned ? "★  " : "") + profile.DisplayName, labelFont, new Rectangle(textLeft, row.Y + Px(9), availableWidth + quotaWidth - Px(41), Px(21)), Theme.Ink);
 
             Quota quota;
             quotas.TryGetValue(profile.Id, out quota);
@@ -342,9 +430,11 @@ namespace NoGate
                 foreach (var window in quota.Windows)
                     if (window.IsGeneral && (lowest == null || window.Remaining < lowest.Remaining)) lowest = window;
             string descriptor = Health(profile);
-            if (lowest != null) descriptor += "  ·  " + quota.CheckedAt.ToString(quota.CheckedAt.Date == DateTime.Today ? "HH:mm" : "MMM d");
+            if (profile.Id == currentId && descriptor == "Ready") descriptor = "Current";
+            if (GroupName(profile).Length > 0) descriptor += "  ·  " + GroupName(profile);
+            else if (lowest != null && !descriptor.Contains("pending")) descriptor += "  ·  " + quota.CheckedAt.ToString(quota.CheckedAt.Date == DateTime.Today ? "HH:mm" : "MMM d");
             DrawText(args.Graphics, descriptor, smallFont, new Rectangle(textLeft, row.Y + Px(31), availableWidth, Px(20)),
-                profile.Id == bestId ? Theme.Accent : Theme.Muted);
+                health);
             string summary = lowest != null && !quota.IsRestricted ? lowest.Percent : "—";
             Color color = lowest == null || quota.IsRestricted ? Theme.Muted : !Fresh(profile) ? Theme.Muted : lowest.Remaining <= preferences.Threshold ? Theme.Warning : Theme.Accent;
             DrawText(args.Graphics, summary, labelFont, new Rectangle(row.Right - quotaWidth, row.Y + Px(30), quotaWidth - Px(11), Px(21)),
@@ -376,12 +466,16 @@ namespace NoGate
             if (hints.GetToolTip(selectedName) != hint) hints.SetToolTip(selectedName, hint);
             string tier = quota == null || string.IsNullOrEmpty(quota.Plan) ? "" : quota.Plan.ToUpperInvariant() + "  ·  ";
             selectedStatus.Text = profile == null ? "" : tier + Health(profile) + (profile.Id == currentId ? "  ·  Current" : "");
-            selectedStatus.ForeColor = profile != null && profile.Id == bestId ? Theme.Accent : Theme.Muted;
+            if (quota != null && quota.Remaining.HasValue)
+                selectedStatus.Text += "  ·  " + quota.CreditLabel;
+            if (hints.GetToolTip(selectedStatus) != selectedStatus.Text) hints.SetToolTip(selectedStatus, selectedStatus.Text);
+            selectedStatus.ForeColor = profile == null ? Theme.Muted : HealthColor(profile);
             Guid? selected = profile == null ? (Guid?)null : profile.Id;
             bool pending = profile != null && quota == null && refreshing;
             bool muted = profile != null && !Fresh(profile);
             if (selected == usageProfile && quota == displayedQuota && loading == pending &&
                 stale == muted && displayedThreshold == preferences.Threshold) return;
+            if (selected != usageProfile && selected.HasValue) BeginReveal();
             loading = pending;
             displayedQuota = quota;
             stale = muted;
@@ -425,7 +519,7 @@ namespace NoGate
         private void PaintWindows(object sender, PaintEventArgs args)
         {
             var g = args.Graphics;
-            g.Clear(Theme.Surface);
+            using (var bg = new SolidBrush(Theme.Surface)) g.FillRectangle(bg, args.ClipRectangle);
             int width = quotaDetails.Width - 2;
             if (width < Px(120) || cardStep == 0) return;
             int count = loading ? 2 : displayedQuota == null ? 0 : displayedQuota.Windows.Count;
@@ -453,7 +547,7 @@ namespace NoGate
                 DrawText(g, window.Label, labelFont, title, Theme.Ink);
                 int digits = Math.Min(Px(28), Math.Max(Px(18), title.Height - Px(14)));
                 PixelArt.Text(g, window.Percent, new Rectangle(width - pad - Px(96), top + (title.Height - digits) / 2, Px(96), digits), color, true);
-                PixelArt.Meter(g, track, window.Remaining, color);
+                PixelArt.Meter(g, track, window.Remaining * reveal, color);
                 DrawText(g, ResetText(window), smallFont, new Rectangle(pad, bottom - Px(32), width - pad * 2, Px(23)), Theme.Muted);
             }
             if (displayedQuota != null)
@@ -486,6 +580,7 @@ namespace NoGate
         {
             base.OnHandleCreated(e);
             SetCaptionTheme(Handle);
+            if (clock.Enabled) ConfigureHotkey();
         }
 
         private static void SetCaptionTheme(IntPtr handle)

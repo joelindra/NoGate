@@ -32,10 +32,25 @@ namespace NoGate
             index = Path.Combine(root, "main-session.json");
         }
 
+        // Two copies of the same checkpoint, never a snapshot of the sign-in itself.
+        // A marker prevents using an older mirror during an interrupted journal update.
         private State Read()
         {
-            if (!File.Exists(index)) return new State();
-            using (var stream = new FileStream(index, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+            string mirror = index + ".mirror";
+            bool writing = File.Exists(index + ".writing");
+            if (!File.Exists(index) && !File.Exists(mirror) && !writing) return new State();
+            try { return ReadState(index); }
+            catch (Exception ex)
+            {
+                if (writing || !File.Exists(mirror) || !(ex is SerializationException ||
+                    ex is InvalidDataException || ex is FileNotFoundException || ex is System.Xml.XmlException)) throw;
+                return ReadState(mirror);
+            }
+        }
+
+        private static State ReadState(string path)
+        {
+            using (var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 var state = (State)new DataContractJsonSerializer(typeof(State)).ReadObject(stream);
                 if (state == null || state.Step < 0 || state.Step > 3 || (state.Step != 0 && state.Active == state.Target))
@@ -47,7 +62,17 @@ namespace NoGate
         private void Write(State state)
         {
             Directory.CreateDirectory(root);
-            string temp = index + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            string marker = index + ".writing";
+            using (var file = new FileStream(marker, FileMode.Create, FileAccess.Write, FileShare.None))
+                file.Flush(true);
+            WriteState(index, state);
+            WriteState(index + ".mirror", state);
+            File.Delete(marker);
+        }
+
+        private static void WriteState(string path, State state)
+        {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
@@ -55,8 +80,8 @@ namespace NoGate
                     new DataContractJsonSerializer(typeof(State)).WriteObject(stream, state);
                     stream.Flush(true);
                 }
-                if (File.Exists(index)) File.Replace(temp, index, null);
-                else File.Move(temp, index);
+                if (File.Exists(path)) File.Replace(temp, path, null);
+                else File.Move(temp, path);
             }
             finally { File.Delete(temp); }
         }
@@ -81,6 +106,15 @@ namespace NoGate
         {
             var state = Read();
             if (state.Step == 0) return;
+            // Check both parked slots before moving anything. A retry may find
+            // the incoming file already returned but the journal still at step 3.
+            bool parked = File.Exists(Auth(Slot(state.Active)));
+            bool incoming = File.Exists(Auth(Slot(state.Target)));
+            bool current = File.Exists(Auth(main));
+            if (state.Step >= 2 && parked != state.HadOutgoing) throw Conflict();
+            if (state.Step == 1 && ((state.HadIncoming && !incoming) || (state.HadOutgoing ? parked == current : parked || current)))
+                throw Conflict();
+            if (state.Step >= 2 && incoming && current) throw Conflict();
             if (state.Step == 3)
             {
                 // If Desktop removed an expired login, the original can still be restored.

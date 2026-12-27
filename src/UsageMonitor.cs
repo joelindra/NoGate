@@ -11,12 +11,14 @@ namespace NoGate
 {
     internal static class UsagePolicy
     {
-        public static DateTime Next(DateTime last, Quota quota, int minutes, bool active, bool waiting, int failures)
+        public static DateTime Next(DateTime last, Quota quota, int minutes, bool active, bool waiting, int failures, int trend = 0)
         {
             if (waiting) return last.AddMinutes(1);
             if (failures > 0)
                 return last.AddMinutes(new[] { 5, 15, 30, 60 }[Math.Min(failures, 4) - 1]);
-            DateTime normal = last.AddMinutes(active ? minutes : Math.Max(5, minutes));
+            // Negative means recently falling. Back off only idle, unchanged profiles.
+            int interval = active ? minutes : Math.Max(trend >= 3 ? 15 : 5, minutes);
+            DateTime normal = active && minutes == 1 && trend < 0 ? last.AddSeconds(30) : last.AddMinutes(interval);
             if (quota == null || quota.IsRestricted) return normal;
             DateTime next = normal;
             DateTime? exhausted = null;
@@ -32,6 +34,31 @@ namespace NoGate
             // Wait for an exhausted limit to reset, but check at least daily.
             if (exhausted.HasValue) return exhausted.Value < last.AddDays(1) ? exhausted.Value : last.AddDays(1);
             return next;
+        }
+
+        public static int Trend(Quota previous, Quota current, int trend)
+        {
+            if (!SameAccount(previous, current) || !current.Remaining.HasValue || previous.Windows.Count != current.Windows.Count)
+                return 0;
+            bool unchanged = true;
+            foreach (var window in current.Windows.Where(w => w.IsGeneral))
+            {
+                var old = previous.Windows.Find(w => w.IsGeneral && w.Label == window.Label);
+                if (old == null) return 0;
+                if (window.Remaining < old.Remaining) return -1;
+                if (window.Remaining != old.Remaining) unchanged = false;
+            }
+            return unchanged ? Math.Min(3, Math.Max(0, trend) + 1) : 0;
+        }
+
+        public static double Score(Quota q, DateTime now)
+        {
+            // Favor the lowest limit. A reset within an hour is worth up to 5 extra points.
+            var general = q.Windows.Where(w => w.IsGeneral).ToArray();
+            if (general.Length == 0) return 0;
+            var lowest = general.OrderBy(w => w.Remaining).ThenByDescending(w => w.Reset).First();
+            double bonus = lowest.Reset.HasValue ? Math.Min(1, Math.Max(0, 1 - (lowest.Reset.Value - now).TotalHours)) : 0;
+            return lowest.Remaining * 0.8 + general.Average(w => w.Remaining) * 0.2 + bonus * 5;
         }
 
         public static bool Recovered(Quota previous, Quota result)
@@ -56,6 +83,7 @@ namespace NoGate
     {
         private readonly HashSet<Guid> cached = new HashSet<Guid>();
         private readonly Dictionary<Guid, int> failures = new Dictionary<Guid, int>();
+        private readonly Dictionary<Guid, int> trends = new Dictionary<Guid, int>();
         private bool offline;
         private Guid? bestId;
         private string CachePath { get { return Path.Combine(Path.GetDirectoryName(store.SettingsPath), "usage.dat"); } }
@@ -78,6 +106,12 @@ namespace NoGate
                     foreach (var window in q.Windows)
                         if (window.Reset.HasValue) window.Reset = window.Reset.Value.ToLocalTime();
                     quotas[profile.Id] = q;
+                    if (q.History != null)
+                    {
+                        history[profile.Id] = q.History.Where(h => h != null && h.Hour >= UsageSample.HourNow - 167 &&
+                            h.Hour <= UsageSample.HourNow && h.Low >= 0 && h.Low <= 100).Take(168).ToList();
+                        q.History = null;
+                    }
                     profile.Email = q.Email;
                     cached.Add(profile.Id);
                 }
@@ -85,18 +119,28 @@ namespace NoGate
             catch (Exception) { status.Text = "Saved usage unavailable. Waiting for a fresh reading."; }
         }
 
+        private bool usageDirty;
         private void SaveUsage()
         {
+            if (!usageDirty) return;
             try
             {
                 var data = quotas.Where(pair => pair.Value.Remaining.HasValue)
                     .ToDictionary(pair => pair.Key.ToString("N"), pair => pair.Value);
-                var bytes = System.Text.Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(data));
+                foreach (var pair in quotas)
+                {
+                    List<UsageSample> list;
+                    if (history.TryGetValue(pair.Key, out list)) pair.Value.History = list;
+                }
+                byte[] bytes;
+                try { bytes = System.Text.Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(data)); }
+                finally { foreach (var q in quotas.Values) q.History = null; }
                 Directory.CreateDirectory(Path.GetDirectoryName(CachePath));
                 string temp = CachePath + ".tmp";
                 File.WriteAllBytes(temp, ProtectedData.Protect(bytes, null, DataProtectionScope.CurrentUser));
                 if (File.Exists(CachePath)) File.Replace(temp, CachePath, null);
                 else File.Move(temp, CachePath);
+                usageDirty = false;
             }
             catch (Exception) { status.Text = "Could not save the local usage cache."; }
         }
@@ -105,6 +149,9 @@ namespace NoGate
         {
             var id = profile.Id;
             profile.Email = null;
+            trends.Remove(id);
+            history.Remove(id);
+            usageDirty = true;
             quotas.Remove(id);
             cached.Remove(id);
             lastRead.Remove(id);
@@ -121,6 +168,9 @@ namespace NoGate
             if (offline != lost)
             {
                 offline = lost;
+                Log("System", null, lost ? "Connection lost" : "Connection restored");
+                if (lost) CancelCountdown(false, "Offline");
+                InvalidateIndicator();
                 status.Text = lost ? "Offline. Showing saved usage." : "Connected. Checking usage…";
                 if (!lost) lastRead.Clear();
                 UpdateQuotaRows();
@@ -132,6 +182,9 @@ namespace NoGate
         {
             var previous = Usage(profile);
             Guid id = profile.Id;
+            bool read = result.Remaining.HasValue && !result.IsRestricted;
+            Log(read ? "Usage" : "Warning", id, read ? result.Remaining.Value.ToString("0.##") + "% remaining" :
+                result.Status == "Sign-in required" ? "Sign-in required" : result.IsRestricted ? "Usage restricted" : "Usage unavailable");
             if (result.Status == "Usage unavailable")
             {
                 int count;
@@ -147,12 +200,18 @@ namespace NoGate
             }
             else failures.Remove(id);
             cached.Remove(id);
+            int trend;
+            trends.TryGetValue(id, out trend);
+            trends[id] = UsagePolicy.Trend(previous, result, trend);
+            if (!UsagePolicy.SameAccount(previous, result)) history.Remove(id);
+            usageDirty = true;
+            RecordUsage(id, result);
             quotas[id] = result;
             UpdateDuplicates();
             if (preferences.ResetAlerts && UsagePolicy.Recovered(previous, result) && !duplicates.Contains(id))
             {
                 if (result.Remaining > preferences.Threshold) notified.Remove(id);
-                tray.ShowBalloonTip(5000, "Codex quota available", profile.DisplayName + " can be used again.", ToolTipIcon.Info);
+                QueueQuotaAlert(profile, false);
             }
             else CheckAlert(profile, result);
         }
@@ -166,9 +225,10 @@ namespace NoGate
 
         private void Recommend()
         {
+            var now = DateTime.Now;
             bestId = profiles.Where(p => !p.AwaitingLogin && !duplicates.Contains(p.Id) &&
                 Fresh(p) && UsagePolicy.Usable(Usage(p)))
-                .OrderByDescending(p => Usage(p).Remaining).ThenByDescending(p => p.Id == currentId)
+                .OrderByDescending(p => UsagePolicy.Score(Usage(p), now)).ThenByDescending(p => p.Id == currentId)
                 .ThenByDescending(p => p.Pinned).Select(p => (Guid?)p.Id).FirstOrDefault();
         }
 
@@ -179,8 +239,13 @@ namespace NoGate
             if (q == null) return refreshing ? "Checking…" : "Not checked";
             if (cached.Contains(p.Id)) return failures.ContainsKey(p.Id) ? "Cached · Retry pending" : "Cached";
             if (duplicates.Contains(p.Id)) return "Duplicate account";
+            if (q.SpendBlocked) return "Workspace limit";
+            if (SwitchRequest.Exhausted(q)) return "Limit reached";
+            if (q.Status == "Sign-in required") return p.AwaitingLogin ? "Waiting for login" : "Sign in again";
+            if (q.Status == "Usage unavailable") return "Unavailable · Retry pending";
             if (q.Status != "Usage available") return q.Status;
             if (!Fresh(p)) return "Refresh due";
+            if (q.Remaining <= preferences.Threshold) return p.Id == bestId ? "Best · Low quota" : "Low quota";
             return p.Id == bestId ? "Best account" : "Ready";
         }
     }

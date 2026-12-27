@@ -22,11 +22,11 @@ namespace NoGate
             this.store = store;
         }
 
-        public Quota ReadQuota(Profile profile)
+        public Quota ReadQuota(Profile profile, CancellationToken token)
         {
             string home = store.Session.AccountHome(profile.Id);
             if (!Directory.Exists(home)) return Quota.Missing("Sign-in required");
-            using (var server = new CodexRpc(home))
+            using (var server = new CodexRpc(home, token))
             {
                 var account = Json.Field(server.Call("account/read", new { refreshToken = false }), "account");
                 if (account == null) return Quota.Missing("Sign-in required");
@@ -54,7 +54,7 @@ namespace NoGate
                 "refresh_token_reused", "please log in", "sign in again" }.Any(message.Contains);
         }
 
-        public static string FileSessionIdentity(string home, bool validate = false)
+        public static string FileSessionIdentity(string home, bool validate = false, Action<Quota> confirm = null)
         {
             if (!Directory.Exists(home)) return null;
             using (var server = new CodexRpc(home))
@@ -67,11 +67,20 @@ namespace NoGate
                     throw new InvalidOperationException("Single-window switching requires a file-backed ChatGPT sign-in.");
                 if (validate)
                 {
-                    try { server.Call("account/rateLimits/read", null); }
+                    object limits;
+                    try { limits = server.Call("account/rateLimits/read", null); }
                     catch (Exception error)
                     {
                         throw new InvalidOperationException(RequiresLogin(error) ?
                             "Sign in again before switching." : "Unable to verify the session. Check your connection and retry.");
+                    }
+                    if (confirm != null)
+                    {
+                        var q = Quota.Missing("Usage unavailable");
+                        q.Email = email;
+                        q.Workspace = Json.Text(account, "workspaceName");
+                        q.Read(limits);
+                        confirm(q);
                     }
                 }
                 return email + "\n" + Json.Text(account, "workspaceName");
@@ -186,7 +195,25 @@ namespace NoGate
         public string Plan;
         public string Status;
         public bool IsRestricted;
+        public bool? IncludedAllowed;
+        public bool? HasCredits;
+        public bool Unlimited;
+        public decimal? CreditBalance;
+        public bool SpendBlocked;
+        public string LimitReason;
+
+        public string CreditLabel
+        {
+            get
+            {
+                if (Unlimited) return "Unlimited credits";
+                if (CreditBalance.HasValue) return "Extra credits " + CreditBalance.Value.ToString("0.####", CultureInfo.CurrentCulture);
+                if (HasCredits.HasValue) return HasCredits.Value ? "Credits available" : "No extra credits";
+                return "Credits unknown";
+            }
+        }
         public DateTime CheckedAt;
+        public List<UsageSample> History;
         public List<QuotaWindow> Windows = new List<QuotaWindow>();
 
         public static Quota Missing(string status)
@@ -204,7 +231,21 @@ namespace NoGate
             }
             if (Windows.Count == 0) AddBucket(Json.Field(result, "rateLimits"), "codex");
 
-            IsRestricted = object.Equals(Json.Field(result, "ordinaryUsageAllowed"), false);
+            object general;
+            if (buckets == null || !buckets.TryGetValue("codex", out general))
+                general = Json.Field(result, "rateLimits");
+            var credits = Json.Field(general, "credits");
+            HasCredits = Json.Field(credits, "hasCredits") as bool?;
+            if (!(Json.Field(credits, "unlimited") is bool)) HasCredits = null;
+            Unlimited = object.Equals(Json.Field(credits, "unlimited"), true);
+            decimal balance;
+            if (decimal.TryParse(Json.Text(credits, "balance"), NumberStyles.Float, CultureInfo.InvariantCulture, out balance)
+                && balance >= 0) CreditBalance = balance;
+            LimitReason = Json.Text(general, "rateLimitReachedType");
+            SpendBlocked = object.Equals(Json.Field(general, "spendControlReached"), true) ||
+                (!string.IsNullOrEmpty(LimitReason) && LimitReason != "rate_limit_reached");
+            IncludedAllowed = Json.Field(result, "ordinaryUsageAllowed") as bool?;
+            IsRestricted = IncludedAllowed == false || SpendBlocked;
             if (IsRestricted) Status = "Usage restricted";
             else if (Windows.Any(window => window.IsGeneral && window.Remaining <= 0))
                 Status = "Limit reached";
@@ -279,11 +320,15 @@ namespace NoGate
         private readonly StreamWriter input;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 8388608 };
         private int nextId;
+        private readonly CancellationToken cancellation;
 
 
-        public CodexRpc(string home)
+        public CodexRpc(string home, CancellationToken token = default(CancellationToken))
         {
+            cancellation = token;
+            token.ThrowIfCancellationRequested();
             string executable = ResolveExecutable();
+            token.ThrowIfCancellationRequested();
             var options = NewProcess(executable, "app-server --stdio");
             options.RedirectStandardInput = true;
             options.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -362,6 +407,7 @@ namespace NoGate
 
         public object Call(string method, object parameters)
         {
+            cancellation.ThrowIfCancellationRequested();
             int id = ++nextId;
             Send(id, method, parameters);
             var timeout = Stopwatch.StartNew();
@@ -381,7 +427,7 @@ namespace NoGate
         {
             if (milliseconds <= 0) throw new TimeoutException("Codex did not complete " + operation + ".");
             Task<string> read = process.StandardOutput.ReadLineAsync();
-            if (!read.Wait(milliseconds)) throw new TimeoutException("Codex did not complete " + operation + ".");
+            if (!read.Wait(milliseconds, cancellation)) throw new TimeoutException("Codex did not complete " + operation + ".");
             if (read.Result == null) throw new IOException("Codex App Server closed before replying.");
             return json.DeserializeObject(read.Result);
         }
@@ -398,7 +444,11 @@ namespace NoGate
             try
             {
                 input.Dispose();
-                if (!process.WaitForExit(1000)) process.Kill();
+                if (!process.WaitForExit(1000))
+                {
+                    process.Kill();
+                    process.WaitForExit();
+                }
             }
             catch (InvalidOperationException) { }
             finally { process.Dispose(); }

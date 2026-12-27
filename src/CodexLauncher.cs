@@ -61,11 +61,27 @@ namespace NoGate
             }
 
             var timeout = Stopwatch.StartNew();
+            // Once Electron is known, poll its window locally. Revalidate the desktop
+            // key via WMI before returning a handle or when the launcher hands off.
+            int candidate = 0;
+            long rescan = 0;
             do
             {
-                Thread.Sleep(timeout.ElapsedMilliseconds < 3000 ? 110 : 400);
-                window = FindWindow(data);
+                Thread.Sleep(timeout.ElapsedMilliseconds < 3000 ? 85 : 250);
+                if (candidate != 0 && timeout.ElapsedMilliseconds < rescan)
+                {
+                    try
+                    {
+                        using (var process = Process.GetProcessById(candidate))
+                            if (!process.HasExited && process.MainWindowHandle == IntPtr.Zero) continue;
+                    }
+                    catch (ArgumentException) { }
+                    catch (InvalidOperationException) { }
+                }
+                bool running;
+                window = FindWindow(data, out running, out candidate);
                 if (window != IntPtr.Zero) return window;
+                rescan = timeout.ElapsedMilliseconds + 900;
             }
             while (timeout.Elapsed < TimeSpan.FromSeconds(22));
 
@@ -202,12 +218,14 @@ namespace NoGate
             return running;
         }
 
-        private void CloseProfile(Profile profile, bool idleOnly = false)
+        private void CloseProfile(Profile profile, bool idleOnly = false, int expectedProcess = 0)
         {
             bool running;
             int id;
             string data = profile.IsDefault ? null : Path.Combine(store.ProfileDirectory(profile), "desktop");
             FindWindow(data, out running, out id);
+            if (expectedProcess != 0 && (!running || id != expectedProcess))
+                throw new InvalidOperationException("The main Codex window changed. Auto switch stopped.");
             if (!running) return;
             using (var process = Process.GetProcessById(id))
             {
@@ -413,7 +431,11 @@ namespace NoGate
             bool running;
             int id;
             FindWindow(profile.IsDefault ? null : Path.Combine(store.ProfileDirectory(profile), "desktop"), out running, out id);
-            if (!running) return;
+            if (running) CheckIdle(profile, id);
+        }
+
+        private void CheckIdle(Profile profile, int id)
+        {
             using (var process = Process.GetProcessById(id))
                 if (HasActiveTurn(store.CodexHome(profile), process.StartTime.ToUniversalTime()))
                     throw new InvalidOperationException("Finish active tasks in " + profile.DisplayName + " before switching.");
@@ -428,32 +450,52 @@ namespace NoGate
             store.Session.Recover();
         }
 
-        public IntPtr OpenAccount(Profile selected, Profile[] profiles, bool singleWindow, Action<string> report)
+        public IntPtr OpenAccount(Profile selected, Profile[] profiles, bool singleWindow, Action<string> report, SwitchRequest request)
         {
             var main = profiles.First(p => p.IsDefault);
             var sessions = store.Session;
-            Recover(profiles);
+            if (request != null)
+            {
+                if (!singleWindow || selected.LoginOnly || selected.AwaitingLogin || sessions.Pending ||
+                    sessions.Active != request.From || selected.Id != request.To || selected.Id == sessions.Active)
+                    throw new InvalidOperationException("Auto switch stopped. The main session changed.");
+            }
+            else Recover(profiles);
             if (selected.LoginOnly)
             {
                 string identity = CodexService.FileSessionIdentity(sessions.AccountHome(selected.Id));
                 if (identity == null)
                     throw new InvalidOperationException("Finish signing in before opening this account. Use Sign in again if needed.");
-                foreach (var existing in profiles.Where(p => p.Id != selected.Id && !p.LoginOnly))
+                report("Checking for duplicate accounts…");
+                var existing = profiles.Where(p => p.Id != selected.Id && !p.LoginOnly);
+                // Limit concurrent App Servers and finish all checks before moving any login.
+                bool duplicate;
+                try
                 {
-                    if (string.Equals(identity, CodexService.FileSessionIdentity(sessions.AccountHome(existing.Id)),
-                        StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException("This account and workspace are already saved. Use the existing account.");
+                    duplicate = existing.AsParallel().WithDegreeOfParallelism(2).Any(p =>
+                        string.Equals(identity, CodexService.FileSessionIdentity(sessions.AccountHome(p.Id)),
+                            StringComparison.OrdinalIgnoreCase));
                 }
+                catch (AggregateException)
+                {
+                    throw new InvalidOperationException("Could not verify all saved profiles. Refresh usage and retry.");
+                }
+                if (duplicate)
+                    throw new InvalidOperationException("This account and workspace are already saved. Use the existing account.");
             }
             if (!singleWindow && !selected.IsDefault)
+            {
+                report("Opening the selected window…");
                 return Open(selected.Id == sessions.Active ? main : selected);
+            }
             if (sessions.Active == selected.Id)
             {
+                report("Finding the main window…");
                 if (singleWindow)
                 {
                     var running = ScanDesktop();
                     var others = RunningProfiles(profiles, running);
-                    foreach (var profile in others) CheckIdle(profile);
+                    foreach (var profile in others) CheckIdle(profile, running[DataKey(profile)].Id);
                     foreach (var profile in others) CloseProfile(profile);
                     DesktopProcess current;
                     if (running.TryGetValue("", out current) && current.Handle != IntPtr.Zero && others.Length == 0)
@@ -467,8 +509,14 @@ namespace NoGate
             // before any window is closed or a sign-in is moved.
             string incomingHome = sessions.AccountHome(selected.Id);
             string outgoingHome = sessions.AccountHome(sessions.Active);
-            var incoming = Task.Run(() => CodexService.FileSessionIdentity(incomingHome, true));
-            var outgoing = Task.Run(() => CodexService.FileSessionIdentity(outgoingHome));
+            Action<Quota> checkTarget = null, checkSource = null;
+            if (request != null)
+            {
+                checkTarget = request.VerifyTarget;
+                checkSource = request.VerifySource;
+            }
+            var incoming = Task.Run(() => CodexService.FileSessionIdentity(incomingHome, true, checkTarget));
+            var outgoing = Task.Run(() => CodexService.FileSessionIdentity(outgoingHome, request != null, checkSource));
             Task.WhenAll(incoming, outgoing).GetAwaiter().GetResult();
             string expected = incoming.Result;
             if (expected == null)
@@ -476,13 +524,18 @@ namespace NoGate
             report("Checking for active tasks…");
             var before = ScanDesktop();
             bool restore = before.ContainsKey("");
-            if (restore) CheckIdle(main);
-            foreach (var profile in RunningProfiles(profiles, before)) CheckIdle(profile);
+            if (request != null && (outgoing.Result == null || !restore || before[""].Handle == IntPtr.Zero ||
+                before.Count != 1 || sessions.Active != request.From || sessions.Pending))
+                throw new InvalidOperationException("Auto switch needs only the main Codex window open.");
+            if (restore) CheckIdle(main, before[""].Id);
+            foreach (var profile in RunningProfiles(profiles, before)) CheckIdle(profile, before[DataKey(profile)].Id);
             report("Closing Codex windows…");
-            CloseProfile(main);
+            CloseProfile(main, false, request != null ? before[""].Id : 0);
             try
             {
                 var after = ScanDesktop();
+                if (request != null && (after.Count != 0 || sessions.Active != request.From || sessions.Pending))
+                    throw new InvalidOperationException("Auto switch stopped because a Codex process changed.");
                 var others = RunningProfiles(profiles, after);
                 foreach (var profile in others) CloseProfile(profile);
                 if (others.Length > 0) after = ScanDesktop();
@@ -491,8 +544,9 @@ namespace NoGate
                 report("Switching accounts…");
                 sessions.BeginSwitch(selected.Id);
                 CheckIdentity(main, expected);
-                report("Reopening and verifying Codex…");
+                report("Reopening Codex…");
                 IntPtr window = Open(main);
+                report("Confirming the new session…");
                 CheckIdentity(main, expected);
                 sessions.Commit();
                 return window;
@@ -503,7 +557,7 @@ namespace NoGate
                 if (sessions.Pending)
                 {
                     CloseProfile(main);
-                    sessions.Recover();
+                    Recover(profiles);
                 }
                 if (restore) Open(main);
                 throw;

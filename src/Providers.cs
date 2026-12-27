@@ -7,9 +7,9 @@ namespace NoGate
 {
     internal interface IAccountProvider
     {
-        Quota ReadQuota(Profile profile);
+        Quota ReadQuota(Profile profile, CancellationToken token);
         Guid? Current(Profile[] profiles);
-        IntPtr Open(Profile selected, Profile[] profiles, bool single, bool adding, Action<string> report);
+        IntPtr Open(Profile selected, Profile[] profiles, bool single, bool adding, Action<string> report, SwitchRequest request);
         void Recover(Profile[] profiles);
         void SignIn(Profile profile, CancellationToken cancellation);
         bool HasWindow(Profile profile);
@@ -46,11 +46,11 @@ namespace NoGate
             service = new CodexService(store);
         }
 
-        public Quota ReadQuota(Profile profile) { return service.ReadQuota(profile); }
+        public Quota ReadQuota(Profile profile, CancellationToken token) { return service.ReadQuota(profile, token); }
         public Guid? Current(Profile[] profiles) { return launcher.CurrentAccount(profiles); }
         public void Recover(Profile[] profiles) { launcher.Recover(profiles); }
 
-        public IntPtr Open(Profile selected, Profile[] profiles, bool single, bool adding, Action<string> report)
+        public IntPtr Open(Profile selected, Profile[] profiles, bool single, bool adding, Action<string> report, SwitchRequest request)
         {
             // Check the selected installation before closing windows or moving any sign-in.
             string manual = CodexRpc.DesktopPath;
@@ -59,8 +59,8 @@ namespace NoGate
                 try { AppPaths.BundledCli(manual); }
                 catch (ArgumentException ex) { throw new InvalidOperationException("Check Codex Desktop in Settings. " + ex.Message); }
             }
-            if (adding) return launcher.Open(selected);
-            return launcher.OpenAccount(selected, profiles, single, report);
+            if (adding) { report("Starting the sign-in window…"); return launcher.Open(selected); }
+            return launcher.OpenAccount(selected, profiles, single, report, request);
         }
 
         public void SignIn(Profile profile, CancellationToken cancellation)

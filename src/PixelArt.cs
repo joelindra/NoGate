@@ -1,9 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 
 namespace NoGate
 {
+    internal enum PixelGlyph { None, Privacy, Compact, Settings, Refresh, Switch, Cleanup, Download, Power, Gemini, Launch }
+
     // Each number is one five-pixel row, most significant pixel on the left.
     internal static class PixelArt
     {
@@ -39,6 +42,33 @@ namespace NoGate
                 }
         }
 
+        private static readonly string[][] icons = {
+            null,
+            new[] { ".........", "...###...", ".##...##.", ".#..#..#.", "#..###..#", ".#..#..#.", ".##...##.", "...###...", "........." },
+            new[] { ".........", "#########", "#.......#", "#.......#", "#..####.#", "#..####.#", "#.......#", "#########", "........." },
+            new[] { "...###...", ".#######.", ".##...##.", "##..#..##", "##.###.##", "##..#..##", ".##...##.", ".#######.", "...###..." },
+            new[] { "..####...", ".##..##.#", "##....###", ".....####", ".........", "####.....", "###....##", "#.##..##.", "...####.." },
+            new[] { "......#..", ".......#.", ".########", ".......#.", "..#...#..", ".#.......", "########.", ".#.......", "..#......" },
+            new[] { ".......##", "......##.", ".....##..", "...###...", "..##.##..", ".##...##.", ".#...##..", "##..##...", "#####...." },
+            new[] { "....#....", "....#....", "....#....", ".#..#..#.", "..#.#.#..", "...###...", "....#....", "#.......#", "#########" },
+            new[] { "....#....", "..#.#.#..", ".#..#..#.", "#...#...#", "#...#...#", "#.......#", ".#.....#.", "..#...#..", "...###..." },
+            new[] { "....#....", "....#....", "...###...", "..#####..", "#########", "..#####..", "...###...", "....#....", "....#...." },
+            new[] { ".........", "...#####.", "......##.", ".....#.#.", "....#..#.", "...#...#.", "..#......", ".#.......", "........." }
+        };
+
+        public static void DrawGlyph(Graphics g, PixelGlyph glyph, Rectangle box, Color color)
+        {
+            var rows = icons[(int)glyph];
+            int unit = Math.Max(1, Math.Min(box.Width, box.Height) / rows.Length);
+            int x = box.X + (box.Width - unit * rows.Length) / 2;
+            int y = box.Y + (box.Height - unit * rows.Length) / 2;
+            using (var brush = new SolidBrush(color))
+                for (int row = 0; row < rows.Length; row++)
+                    for (int col = 0; col < rows[row].Length; col++)
+                        if (rows[row][col] == '#')
+                            g.FillRectangle(brush, x + col * unit, y + row * unit, unit, unit);
+        }
+
         private static readonly string[][] Faces = {
             new[] { ".....#.....", ".....+.....", "..+++++++..", ".#########.", ".#.......#.",
                     "##.##.##.##", "##.##.##.##", ".#.......#.", ".#########.", "...#####..." },
@@ -54,16 +84,30 @@ namespace NoGate
         private static readonly Color[] Colors = { Theme.Accent, Theme.Violet, Theme.Warning,
             Color.FromArgb(120, 200, 255), Color.FromArgb(255, 147, 190) };
 
-        public static void Avatar(Graphics g, Rectangle box, int seed)
+        public static void Avatar(Graphics g, Rectangle box, int seed, Color? tint = null, bool blink = false, bool low = false)
         {
             var rows = Faces[seed % Faces.Length];
             int unit = Math.Max(1, box.Width / 11);
             int x = box.X + (box.Width - 11 * unit) / 2, y = box.Y + (box.Height - 10 * unit) / 2;
-            using (var brush = new SolidBrush(Colors[seed / Faces.Length % Colors.Length]))
+            using (var brush = new SolidBrush(tint ?? Colors[seed / Faces.Length % Colors.Length]))
                 for (int j = 0; j < rows.Length; j++)
                     for (int i = 0; i < rows[j].Length; i++)
                         if (rows[j][i] != '.')
                             g.FillRectangle(rows[j][i] == '+' ? Brushes.White : brush, x + i * unit, y + j * unit, unit, unit);
+            if (!blink && !low) return;
+            using (var face = new SolidBrush(tint ?? Colors[seed / Faces.Length % Colors.Length]))
+            using (var detail = new SolidBrush(Theme.Background))
+            {
+                g.FillRectangle(face, x + unit, y + unit * 4, unit * 9, unit * 4);
+                for (int eye = 2; eye <= 7; eye += 5)
+                    g.FillRectangle(detail, x + eye * unit, y + unit * 5, unit * 2, blink ? unit : unit * 2);
+                if (low)
+                {
+                    g.FillRectangle(detail, x + 4 * unit, y + 7 * unit, 3 * unit, unit);
+                    g.FillRectangle(detail, x + 3 * unit, y + 8 * unit, unit, unit);
+                    g.FillRectangle(detail, x + 7 * unit, y + 8 * unit, unit, unit);
+                }
+            }
         }
 
         public static void Meter(Graphics g, Rectangle area, double percent, Color color)
@@ -86,57 +130,119 @@ namespace NoGate
                 }
         }
 
-        // Draw once at device scale. The skyline is blitted without filtering on resize.
-        public static Bitmap Skyline(int pixel)
+        // One cached panorama per theme. The header reveals more of its left edge
+        // on wider windows, keeping the sun, reflections and trees at native size.
+        public static Bitmap Skyline(float scale)
         {
-            var image = new Bitmap(154 * pixel, 48 * pixel);
+            const int width = 540, height = 36, horizon = 27, sun = width - 79;
+            var image = new Bitmap(width, height);
             using (var g = Graphics.FromImage(image))
-            using (var brush = new SolidBrush(Theme.Muted))
+            using (var brush = new SolidBrush(Theme.Background))
             {
-                g.ScaleTransform(pixel, pixel);
                 var random = new Random(72);
-                for (int i = 0; i < 37; i++)
+                g.Clear(Theme.Background);
+                // Dusk bands and a warm glow just above the lake.
+                for (int y = 4; y < horizon; y++)
                 {
-                    int x = random.Next(6, 146), y = random.Next(2, 36);
-                    brush.Color = i % 4 == 0 ? Theme.Accent : Theme.Line;
+                    brush.Color = Color.FromArgb(4 * (y - 4), Theme.Violet);
+                    g.FillRectangle(brush, 0, y, width, 1);
+                    for (int band = 0; band < 5; band++)
+                    {
+                        int radius = (y - 3) * (7 - band);
+                        brush.Color = Color.FromArgb((y - 3) * 2, Theme.Warning);
+                        g.FillRectangle(brush, sun - radius, y, radius * 2, 1);
+                    }
+                }
+                for (int i = 0; i < 140; i++)
+                {
+                    int x = random.Next(width), y = random.Next(2, 21);
+                    brush.Color = i % 5 == 0 ? Theme.Accent : Color.FromArgb(140, Theme.Muted);
                     g.FillRectangle(brush, x, y, 1, 1);
-                    if (i % 7 != 0) continue;
+                    if (i % 14 != 0) continue;
                     g.FillRectangle(brush, x - 1, y, 3, 1);
                     g.FillRectangle(brush, x, y - 1, 1, 3);
                 }
-                for (int y = -12; y <= 12; y++)
+                for (int y = -10; y <= 10; y++)
                 {
-                    if (y == 4 || y == 8 || y == 11) continue;
-                    int radius = (int)Math.Sqrt(155 - y * y);
-                    brush.Color = y < -5 ? Color.FromArgb(255, 216, 149) : y < 1 ? Theme.Warning :
-                        y < 6 ? Color.FromArgb(255, 132, 157) : Color.FromArgb(219, 103, 178);
-                    g.FillRectangle(brush, 91 - radius, 21 + y, 2 * radius + 1, 1);
+                    if (y == 4 || y == 7 || y == 9) continue;
+                    int r = (int)Math.Sqrt(109 - y * y);
+                    brush.Color = y < -5 ? Color.FromArgb(255, 221, 154) : y < 0 ? Theme.Warning :
+                        y < 5 ? Color.FromArgb(255, 139, 142) : Color.FromArgb(255, 108, 160);
+                    g.FillRectangle(brush, sun - r, 16 + y, 2 * r + 1, 1);
                 }
-                for (int x = 0; x < 154; x++)
+                for (int i = 0; i < 15; i++)
                 {
-                    int peak = Math.Max(27 - Math.Abs(x - 56), 20 - Math.Abs(x - 109));
-                    int h = Math.Max(peak, Math.Max(15 - Math.Abs(x - 32), 12 - Math.Abs(x - 84) / 2));
-                    h = Math.Max(0, h + random.Next(2));
-                    brush.Color = x < 56 || (x > 84 && x < 109) ? Color.FromArgb(101, 84, 173) : Color.FromArgb(64, 62, 126);
-                    g.FillRectangle(brush, x, 48 - h, 1, h);
-                    if (h > 21 && x < 57) g.FillRectangle(Brushes.Lavender, x, 48 - h, 1, random.Next(1, 4));
-                    int ridge = Math.Min(Math.Min(x, 153 - x), 10 + (int)(4 * Math.Sin(x * 0.12)) + random.Next(3));
-                    brush.Color = Color.FromArgb(47, 49, 100);
-                    g.FillRectangle(brush, x, 48 - ridge, 1, ridge);
+                    int x = random.Next(width - 18), y = random.Next(10, 21);
+                    brush.Color = Color.FromArgb(120, Theme.Violet);
+                    g.FillRectangle(brush, x, y, random.Next(7, 26), 1);
+                    g.FillRectangle(brush, x + 4, y - 1, random.Next(3, 11), 1);
                 }
-                brush.Color = Color.FromArgb(26, 32, 64);
-                for (int x = 5; x < 149; x += random.Next(3, 7))
+                // Faceted ridges, snow caps and overlapping foothills.
+                var sunlit = Color.FromArgb((Theme.Line.R + Theme.Violet.R) / 2,
+                    (Theme.Line.G + Theme.Violet.G) / 2, (Theme.Line.B + Theme.Violet.B) / 2);
+                for (int x = 0; x < width; x++)
                 {
-                    int h = random.Next(5, 12) + Math.Max(0, 15 - Math.Min(Math.Abs(x - 22), Math.Abs(x - 129)));
-                    g.FillRectangle(brush, x, 48 - h, 1, h);
-                    for (int y = 2; y < h; y++)
+                    int d = x - sun;
+                    int ridge = (int)(8 + 3 * Math.Sin(x * 0.13) + 4 * Math.Sin(x * 0.055));
+                    int peak = Math.Max(19 - Math.Abs(d + 48) * 2 / 3, 16 - Math.Abs(d - 43) * 2 / 3);
+                    int reach = Math.Min(30, Math.Abs(d) / 2);
+                    int h = Math.Max(0, Math.Min(reach, Math.Max(ridge, peak) + random.Next(-1, 2)));
+                    bool lit = d < 0 ? d > -48 : d < 43;
+                    brush.Color = peak >= ridge && lit ? sunlit : Theme.Line;
+                    g.FillRectangle(brush, x, horizon - h, 1, h);
+                    if (peak >= 15 && h > 14)
                     {
-                        int radius = (y + y % 4) / 4;
-                        g.FillRectangle(brush, x - radius, 48 - h + y, radius * 2 + 1, 1);
+                        brush.Color = lit ? Color.FromArgb(250, 207, 227) : Theme.Violet;
+                        g.FillRectangle(brush, x, horizon - h, 1, 1 + random.Next(3));
                     }
+                    int near = Math.Max(0, Math.Min(reach - 2, (int)(6 + 4 * Math.Sin(x * 0.18)) + random.Next(2)));
+                    brush.Color = Theme.Raised;
+                    g.FillRectangle(brush, x, horizon - near, 1, near);
                 }
+                for (int y = 0; y < height - horizon; y++)
+                {
+                    brush.Color = y == 0 ? Theme.Line : Theme.Surface;
+                    g.FillRectangle(brush, 0, horizon + y, width, 1);
+                    for (int i = 0; i < 45; i++)
+                    {
+                        brush.Color = i % 3 == 0 ? Theme.Line : Theme.Raised;
+                        g.FillRectangle(brush, random.Next(width), horizon + y, random.Next(2, 13), 1);
+                    }
+                    int r = 12 - y;
+                    brush.Color = y % 2 == 0 ? Theme.Warning : Color.FromArgb(222, 111, 157);
+                    g.FillRectangle(brush, sun - r + random.Next(-4, 4), horizon + y, 2 * r, 1);
+                }
+                for (int x = 2; x < width; x += random.Next(2, 6))
+                {
+                    int d = Math.Abs(x - sun);
+                    if (d < 23) continue;
+                    int y = Math.Min(height, horizon + (d - 18) / 4);
+                    int h = Math.Min(d / 3, random.Next(5, 15) + (x > width - 24 ? 10 : 0));
+                    brush.Color = Theme.Background;
+                    g.FillRectangle(brush, x, y - h, 1, h);
+                    for (int j = 2; j < h; j++)
+                    {
+                        int r = (j + j % 4) / 4;
+                        g.FillRectangle(brush, x - r, y - h + j, r * 2 + 1, 1);
+                    }
+                    g.FillRectangle(brush, x - 3, y - 2, 7, 2);
+                }
+                using (var edge = new LinearGradientBrush(new Rectangle(width - 26, 0, 26, height),
+                    Color.FromArgb(0, Theme.Background), Theme.Background, 0f))
+                    g.FillRectangle(edge, width - 26, 0, 26, height);
             }
-            return image;
+            // Rasterize once at the display DPI, including fractional scale factors.
+            using (image)
+            {
+                var result = new Bitmap((int)Math.Round(width * 2 * scale), (int)Math.Round(height * 2 * scale));
+                using (var g = Graphics.FromImage(result))
+                {
+                    g.InterpolationMode = InterpolationMode.NearestNeighbor;
+                    g.PixelOffsetMode = PixelOffsetMode.Half;
+                    g.DrawImage(image, 0, 0, result.Width, result.Height);
+                }
+                return result;
+            }
         }
     }
 }

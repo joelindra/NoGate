@@ -78,11 +78,11 @@ flowchart TD
     Restore -->|Conflicting files| Halt[Stop recovery and preserve the pending journal]
 ```
 
-After an interruption, startup and the next open request check for a nonzero journal step. If a managed Codex process is still running, NoGate asks the user to quit Codex before retrying. Otherwise, `Recover` works backward from the recorded step. `MoveOnce` recognizes a completed move if the app stopped before it wrote the next checkpoint.
+After an interruption, startup and the next open request check for a nonzero journal step. If a managed Codex process is still running, NoGate prompts the user to quit Codex and schedules bounded retries at 30-second intervals. Conflicting files pause retries. Otherwise, `Recover` works backward from the recorded step. `MoveOnce` recognizes a completed move if the app stopped before it wrote the next checkpoint.
 
 ## 4. Refresh usage and sign in again
 
-NoGate scans Codex processes once per discovery pass across all profiles. The refresh queue prioritizes the current and selected accounts and checks up to two separate profiles in parallel. Switching cancels queued checks, waits for in-flight reads, and gets exclusive access to the session. `AccountHome` resolves the current location of each profile's sign-in before NoGate starts the bundled Codex App Server over standard input and output. [Codex RPC client](../src/CodexService.cs) · [Alerts and countdowns](../src/AccountTools.cs)
+NoGate scans Codex processes once per discovery pass across all profiles. The refresh queue prioritizes the current and selected accounts and checks up to two separate profiles in parallel. Switching cancels queued checks, signals in-flight quota reads to stop and waits for their workers to exit before taking exclusive access to the session. Identity and active task checks still run before sign-in files move. `AccountHome` resolves the current location of each profile's sign-in before NoGate starts the bundled Codex App Server over standard input and output. [Codex RPC client](../src/CodexService.cs) · [Alerts and countdowns](../src/AccountTools.cs)
 
 ```mermaid
 flowchart TD
@@ -103,3 +103,13 @@ flowchart TD
     Required -->|User chooses Sign in again| Login[Run codex login for the selected profile]
     Login -->|Completion or cancellation| Check
 ```
+
+## Desktop monitoring and recovery
+
+[Desktop state](../src/DesktopState.cs) handles network availability and the Windows automatic resume message. Repeated events restart a short timer. A reconnect cancels any countdown, invalidates previous check times and schedules a refresh when the UI is idle. The tray and single-window scope still apply. Sorting and window coordinates are stored separately from the portable preferences.
+
+[Session checkpoints](../src/MainSession.cs) write a marker, atomically replace the primary journal and its mirror, then clear the marker. A missing or unreadable primary can fall back to the mirror only when no write is in progress. Both copies contain metadata only. Recovery still requires idle windows and consistent slot contents.
+
+[Activity](../src/Activity.cs) records bounded operational events and stage durations. It resolves profile names at display time and protects the persisted event list with Windows DPAPI. [Settings backup](../src/SettingsBackup.cs) uses a separate, versioned allowlist of primitive options.
+
+[Account health](../src/Overview.cs) uses the same freshness checks as the dashboard. [Usage history](../src/UsageHistory.cs) records the time and reset boundary for the observed minimum. Forecasts use up to six consecutive hourly changes. The confidence indicator is a heuristic based on variation across these rates. No scheduling decision consumes a forecast.

@@ -9,6 +9,17 @@ namespace NoGate
 {
     internal sealed class Preferences
     {
+        public Dictionary<string, string> Groups { get; set; }
+        public Dictionary<string, int> Avatars { get; set; }
+        public int Palette { get; set; }
+        public bool Motion { get; set; }
+        public bool Hotkey { get; set; }
+        public bool Adaptive { get; set; }
+        public bool AutoSwitch { get; set; }
+        public const int MinSwitchDelay = 1, MaxSwitchDelay = 60, DefaultSwitchDelay = 5;
+        public int AutoSwitchDelaySeconds { get; set; }
+        public Dictionary<string, string> SwitchAccounts { get; set; }
+        public List<string> ManualOrder { get; set; }
         public bool MaskEmails { get; set; }
         public bool Alerts { get; set; }
         public int Threshold { get; set; }
@@ -26,7 +37,12 @@ namespace NoGate
 
         public Preferences()
         {
-            DynamicIcon = true;
+            Motion = Hotkey = Adaptive = DynamicIcon = true;
+            Groups = new Dictionary<string, string>();
+            Avatars = new Dictionary<string, int>();
+            ManualOrder = new List<string>();
+            SwitchAccounts = new Dictionary<string, string>();
+            AutoSwitchDelaySeconds = DefaultSwitchDelay;
             Aliases = new Dictionary<string, string>();
             Pins = new List<string>();
             Threshold = 15;
@@ -42,7 +58,14 @@ namespace NoGate
             catch (InvalidOperationException) { return new Preferences { MaskEmails = true }; }
             if (settings == null || settings.Minutes < 1 || settings.Minutes > 120 ||
                 settings.Threshold < 1 || settings.Threshold > 100) return new Preferences();
+            if (settings.SwitchAccounts == null) settings.SwitchAccounts = new Dictionary<string, string>();
+            if (settings.AutoSwitchDelaySeconds < MinSwitchDelay || settings.AutoSwitchDelaySeconds > MaxSwitchDelay)
+                settings.AutoSwitchDelaySeconds = DefaultSwitchDelay;
             if (settings.Aliases == null) settings.Aliases = new Dictionary<string, string>();
+            if (settings.ManualOrder == null) settings.ManualOrder = new List<string>();
+            if (settings.Palette < 0 || settings.Palette >= Theme.Names.Length) settings.Palette = 0;
+            if (settings.Groups == null) settings.Groups = new Dictionary<string, string>();
+            if (settings.Avatars == null) settings.Avatars = new Dictionary<string, int>();
             if (settings.Pins == null) settings.Pins = new List<string>();
             return settings;
         }
@@ -69,6 +92,8 @@ namespace NoGate
         private void ApplyPreferences()
         {
             CodexRpc.DesktopPath = preferences.CodexPath;
+            if (preferences.MaskEmails && groupFilter != null) { groupFilter = null; filter.Text = "Filter / sort"; }
+            privacy.Text = preferences.MaskEmails ? "Unmask" : "Privacy";
             foreach (var profile in profiles)
             {
                 string key = profile.Id.ToString("N");
@@ -86,16 +111,22 @@ namespace NoGate
             if (busy || !Enabled) return;
             try
             {
+                if (mini != null) mini.Close();
+                bool countdownWasPending = pendingSwitch != null;
                 bool wasEnabled;
                 using (var key = Registry.CurrentUser.OpenSubKey(StartupPath))
                     wasEnabled = key != null && key.GetValue("NoGate") != null;
                 using (var dialog = new SettingsDialog(preferences, wasEnabled) { Icon = Icon })
                 {
-                    dialog.Shown += delegate { SetCaptionTheme(dialog.Handle); };
+                    PrepareDialog(dialog);
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     var updated = dialog.Result;
                     updated.Save(store.SettingsPath);
+                    bool themeChanged = preferences.Palette != updated.Palette;
+                    bool delayChanged = preferences.AutoSwitchDelaySeconds != updated.AutoSwitchDelaySeconds;
                     preferences = updated;
+                    if (themeChanged) RefreshTheme();
+                    UpdateAnimation();
                     ApplyPreferences();
                     Recommend();
                     notified.Clear();
@@ -103,8 +134,15 @@ namespace NoGate
                     search.Clear();
                     ReloadList(SelectedProfile == null ? Guid.Empty : SelectedProfile.Id);
                     ShowCurrentAccount();
+                    UpdateOverview();
                     hints.SetToolTip(status, "");
                     status.Text = "Settings saved.";
+                    if (countdownWasPending && delayChanged)
+                    {
+                        CancelCountdown();
+                        ScheduleSwitch();
+                    }
+                    ConfigureHotkey();
                     if (dialog.Startup != wasEnabled)
                         using (var key = Registry.CurrentUser.CreateSubKey(StartupPath))
                         {
@@ -119,7 +157,7 @@ namespace NoGate
         private void AddShortcut(string name, string path)
         {
             if (string.IsNullOrEmpty(path)) return;
-            trayMenu.Items.Add("Open " + name, null, delegate
+            AddTrayCommand("Open " + name, PixelGlyph.Gemini, delegate
             {
                 try
                 {
